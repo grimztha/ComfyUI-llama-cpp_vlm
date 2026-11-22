@@ -71,11 +71,13 @@ if "llama_cpp" not in sys.modules:
         DRAFT_MTP = 3
         DRAFT_DFLASH = 4
         DRAFT_DSPARK = 5
-        NGRAM_SIMPLE = 6
-        NGRAM_MAP_K = 7
-        NGRAM_MAP_K4V = 8
-        NGRAM_MOD = 9
-        NGRAM_CACHE = 10
+        DRAFT_DFLASH2 = 6
+        DRAFT_LILICORR = 7
+        NGRAM_SIMPLE = 8
+        NGRAM_MAP_K = 9
+        NGRAM_MAP_K4V = 10
+        NGRAM_MOD = 11
+        NGRAM_CACHE = 12
     class SpecConfig:
         def __init__(self, spec_type=SpeculativeType.NONE, **kwargs):
             self.spec_type = spec_type
@@ -296,8 +298,25 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         self.assertIn("speculative", captured_kwargs)
         spec = captured_kwargs["speculative"]
         self.assertIsInstance(spec, SpecConfig)
-        self.assertEqual(spec.spec_type, SpeculativeType.DRAFT_DFLASH)
+        self.assertEqual(spec.spec_type, SpeculativeType.DRAFT_LILICORR)
         self.assertTrue(hasattr(spec, "draft_model_path"))
+
+        # Verify explicit DFlash2 routing
+        nodes.LLAMA_CPP_STORAGE.current_config = None
+        captured_kwargs.clear()
+        orig_init = nodes.Llama.__init__
+        try:
+            nodes.Llama.__init__ = mock_init
+            loader.loadmodel(
+                model="target_model.gguf",
+                speculative_mode="DFlash2",
+                draft_model="draft_dflash2.gguf"
+            )
+        finally:
+            nodes.Llama.__init__ = orig_init
+        spec_df2 = captured_kwargs["speculative"]
+        self.assertEqual(spec_df2.spec_type, SpeculativeType.DRAFT_DFLASH2)
+        self.assertTrue(hasattr(spec_df2, "draft_model_path"))
 
     def test_model_loader_mtp_speculative(self):
         loader = nodes.llama_cpp_model_loader()
@@ -381,7 +400,8 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         req_path = os.path.join(REPO_ROOT, "requirements.txt")
         with open(req_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("0.4.7", content)
+        self.assertIn("0.4.8", content)
+        self.assertNotIn("0.4.7", content)
         self.assertNotIn("0.4.6", content)
         self.assertNotIn("0.4.1", content)
 

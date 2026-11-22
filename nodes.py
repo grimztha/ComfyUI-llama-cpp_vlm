@@ -452,8 +452,12 @@ class LLAMA_CPP_STORAGE:
                 from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
                 resolved_type = None
 
-                if speculative_mode in ("DFlash", "DFlash2", "LiliCorr"):
+                if speculative_mode == "DFlash":
                     resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", None)
+                elif speculative_mode == "DFlash2":
+                    resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH2", getattr(SpeculativeType, "DRAFT_DFLASH", None))
+                elif speculative_mode == "LiliCorr":
+                    resolved_type = getattr(SpeculativeType, "DRAFT_LILICORR", getattr(SpeculativeType, "DRAFT_DFLASH", None))
                 elif speculative_mode == "DSpark":
                     resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", None)
                 elif speculative_mode == "MTP":
@@ -482,6 +486,8 @@ class LLAMA_CPP_STORAGE:
                     spec_kwargs = {"spec_type": resolved_type}
                     if draft_model_path and resolved_type in {
                         getattr(SpeculativeType, "DRAFT_DFLASH", None),
+                        getattr(SpeculativeType, "DRAFT_DFLASH2", None),
+                        getattr(SpeculativeType, "DRAFT_LILICORR", None),
                         getattr(SpeculativeType, "DRAFT_DSPARK", None),
                         getattr(SpeculativeType, "DRAFT_MTP", None),
                         getattr(SpeculativeType, "DRAFT_EAGLE3", None),
@@ -807,7 +813,7 @@ class llama_cpp_model_loader:
                 }),
                 "draft_model": (draft_model_list, {
                     "default": "None",
-                    "tooltip": "Optional draft / sidecar model for DFlash / DFlash2 / LiliCorr / DSpark / MTP / Eagle3 speculative decoding (llama.cpp 0.3.49+ / 0.4.1+ / 0.4.5+ / 0.4.6+ / 0.4.7+).\nNote: In llama-cpp-python 0.4.3+, MTP supports multimodal image chat (0.4.7+ adds NextN device hidden-state transfer and Gemma4 assistant multimodal prefill). In 0.4.6+, DFlash / DFlash2 / DSpark benefit from native device feature transfers. Other draft sidecars (DFlash/DFlash2/LiliCorr/DSpark/Eagle3) accelerate text generation and are automatically bypassed when processing multimodal inputs."
+                    "tooltip": "Optional draft / sidecar model for DFlash / DFlash2 / LiliCorr / DSpark / MTP / Eagle3 speculative decoding (llama.cpp 0.3.49+ / 0.4.1+ / 0.4.5+ / 0.4.6+ / 0.4.7+ / 0.4.8+).\nNote: In llama-cpp-python 0.4.3+, MTP supports multimodal image chat (0.4.7+ adds NextN device hidden-state transfer and Gemma4 assistant multimodal prefill). In 0.4.6+, DFlash / DFlash2 / DSpark benefit from native device feature transfers, and 0.4.8+ adds explicit DRAFT_DFLASH2 / DRAFT_LILICORR type validation. Other draft sidecars (DFlash/DFlash2/LiliCorr/DSpark/Eagle3) accelerate text generation and are automatically bypassed when processing multimodal inputs."
                 }),
             }
         }

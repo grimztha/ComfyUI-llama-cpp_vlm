@@ -69,11 +69,13 @@ if "llama_cpp" not in sys.modules:
         DRAFT_MTP = 3
         DRAFT_DFLASH = 4
         DRAFT_DSPARK = 5
-        NGRAM_SIMPLE = 6
-        NGRAM_MAP_K = 7
-        NGRAM_MAP_K4V = 8
-        NGRAM_MOD = 9
-        NGRAM_CACHE = 10
+        DRAFT_DFLASH2 = 6
+        DRAFT_LILICORR = 7
+        NGRAM_SIMPLE = 8
+        NGRAM_MAP_K = 9
+        NGRAM_MAP_K4V = 10
+        NGRAM_MOD = 11
+        NGRAM_CACHE = 12
     class SpecConfig:
         def __init__(self, spec_type=SpeculativeType.NONE, **kwargs):
             self.spec_type = spec_type
