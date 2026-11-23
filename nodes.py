@@ -789,8 +789,12 @@ def strip_think_block(text: str) -> str:
         return ""
     cleaned = THINK_BLOCK_PATTERN.sub('', text)
     cleaned = THINK_BLOCK_UNCLOSED_PATTERN.sub('', cleaned)
+    if "</think>" in cleaned:
+        cleaned = cleaned.rsplit("</think>", 1)[-1]
     cleaned = GEMMA4_THINK_BLOCK_PATTERN.sub('', cleaned)
     cleaned = GEMMA4_THINK_UNCLOSED_PATTERN.sub('', cleaned)
+    if "<channel|>" in cleaned:
+        cleaned = cleaned.rsplit("<channel|>", 1)[-1]
     return cleaned.strip()
 
 def _flatten_image_tensors(val) -> list:
@@ -1227,13 +1231,23 @@ class llama_cpp_instruct_adv:
         final_params = {k: v for k, v in _parameters.items() if k in completion_params}
         if "presence_penalty" in _parameters and "presence_penalty" not in completion_params and "present_penalty" in completion_params:
             final_params["present_penalty"] = _parameters["presence_penalty"]
+        if "repeat_penalty" in final_params and final_params["repeat_penalty"] is not None and final_params["repeat_penalty"] <= 0.0:
+            final_params["repeat_penalty"] = 1.0
 
         active_chat_handler = (LLAMA_CPP_STORAGE.current_config or {}).get("chat_handler", "")
-        if "reasoning_budget" in final_params and active_chat_handler == "Gemma4-Thinking":
-            if "reasoning_start" in completion_params and "reasoning_start" not in final_params:
-                final_params["reasoning_start"] = "<|channel>thought\n"
-            if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
-                final_params["reasoning_end"] = "<channel|>"
+        if "reasoning_budget" in final_params:
+            if active_chat_handler == "Gemma4-Thinking":
+                if "reasoning_start" in completion_params and "reasoning_start" not in final_params:
+                    final_params["reasoning_start"] = "<|channel>thought\n"
+                if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
+                    final_params["reasoning_end"] = "<channel|>"
+            elif active_chat_handler in (
+                "Qwen3.5-Thinking", "Qwen3.6-Thinking", "Qwen3.8-Thinking",
+                "Qwen3-VL-Thinking", "MiniCPM-v4.5-Thinking", "MiniCPM-v4.6-Thinking",
+                "GLM-4.6V-Thinking",
+            ):
+                if "reasoning_start_in_prompt" in completion_params and "reasoning_start_in_prompt" not in final_params:
+                    final_params["reasoning_start_in_prompt"] = True
 
         # Check if the dialogue involves multimodal media (images/videos)
         has_media = len(all_images) > 0 or bool(valid_video_source) or any(
@@ -1251,15 +1265,17 @@ class llama_cpp_instruct_adv:
         # Speculative Decoding: In llama-cpp-python 0.4.0+, N-gram speculation (NGRAM_MAP_K/K4V)
         # declares supports_predecoded_media=True and can safely accelerate multimodal generation.
         # In llama-cpp-python 0.4.3+, MTP (LlamaMTPDecoding) also supports MTMD image speculation (supports_predecoded_media=True).
-        # Draft sidecars without media support (DFlash / DFlash2 / LiliCorr / DSpark / Eagle) remain text-only (supports_predecoded_media=False)
-        # and must be bypassed during multimodal evaluation to avoid KV cache invalidation.
+        # Draft sidecars without media support (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) remain text-only (supports_predecoded_media=False)
+        # and must be bypassed whenever MTMD prefill or multimodal media is active to avoid NotImplementedError / KV mismatch.
         spec_engine = getattr(LLAMA_CPP_STORAGE.llm, "speculative", None)
-        bypass_spec = has_media and spec_engine is not None and not getattr(spec_engine, "supports_predecoded_media", False)
+        is_mtmd_active = _MTMD and isinstance(LLAMA_CPP_STORAGE.chat_handler, MTMDChatHandler)
+        bypass_spec = (has_media or is_mtmd_active) and spec_engine is not None and not getattr(spec_engine, "supports_predecoded_media", False)
         if bypass_spec:
             spec_conf = getattr(spec_engine, "config", None)
             engine_name = getattr(spec_conf, "spec_type", None)
             engine_str = getattr(engine_name, "name", type(spec_engine).__name__)
-            print(f"[llama-cpp_vlm] Multimodal input detected: speculative engine '{engine_str}' is text-only; automatically bypassing speculation for this multimodal request.")
+            reason = "Multimodal input" if has_media else "MTMD chat handler"
+            print(f"[llama-cpp_vlm] {reason} detected: speculative engine '{engine_str}' is text-only; automatically bypassing speculation for this request.")
             LLAMA_CPP_STORAGE.llm.speculative = None
 
         input_tokens = 0
@@ -1391,8 +1407,7 @@ class llama_cpp_instruct_adv:
                     out1 = strip_think_block(content.removeprefix(": ").lstrip())
                     out2 = [out1]
             else:
-                user_content.append({"type": "text", "text": prompt_text})
-                messages.append({"role": "user", "content": user_content})
+                messages.append({"role": "user", "content": prompt_text})
                 try:
                     output = self.run_chat_completion_with_abort(messages=messages, seed=active_seed, **final_params)
                 except Exception as e:
@@ -1517,6 +1532,9 @@ class llama_cpp_parameters:
 
         if kwargs.get("dry_multiplier", 0.0) == 0.0:
             kwargs.pop("dry_multiplier", None)
+
+        if "repeat_penalty" in kwargs and kwargs["repeat_penalty"] is not None and kwargs["repeat_penalty"] <= 0.0:
+            kwargs["repeat_penalty"] = 1.0
 
         return (kwargs,)
     

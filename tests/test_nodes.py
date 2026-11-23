@@ -1002,6 +1002,108 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         finally:
             nodes.Llama.__init__ = orig_init
 
+    def test_prompt_opened_think_stripping_and_qwen_reasoning_budget(self):
+        self.assertEqual(
+            nodes.strip_think_block("internal thoughts\n</think>\n\nActual answer."),
+            "Actual answer."
+        )
+        self.assertEqual(
+            nodes.strip_think_block("gemma thoughts<channel|>Actual answer."),
+            "Actual answer."
+        )
+
+        inst = nodes.llama_cpp_instruct_adv()
+        captured = {}
+        class MockQwenThinkLLM:
+            def create_chat_completion(self, messages=None, seed=None, reasoning_budget=-1, reasoning_start_in_prompt=False, repeat_penalty=1.0, **kwargs):
+                captured["messages"] = messages
+                captured["reasoning_budget"] = reasoning_budget
+                captured["reasoning_start_in_prompt"] = reasoning_start_in_prompt
+                captured["repeat_penalty"] = repeat_penalty
+                return {"choices": [{"message": {"content": "thinking...\n</think>\n\nClean reply"}}]}
+
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        orig_handler = nodes.LLAMA_CPP_STORAGE.chat_handler
+        try:
+            cfg = {"chat_handler": "Qwen3.8-Thinking", "n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = MockQwenThinkLLM()
+            nodes.LLAMA_CPP_STORAGE.chat_handler = None
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+            out1, out2, _ = inst.process(
+                llama_model=cfg,
+                preset_prompt="Empty - Nothing",
+                custom_prompt="Hello",
+                system_prompt="",
+                inference_mode="one by one",
+                max_frames=24,
+                max_size=512,
+                seed=1,
+                force_offload=False,
+                save_states=False,
+                unique_id="q38_think_test",
+                parameters={"reasoning_budget": 128, "repeat_penalty": 0.0},
+            )
+            self.assertEqual(out1, "Clean reply")
+            self.assertEqual(out2, ["Clean reply"])
+            self.assertTrue(captured["reasoning_start_in_prompt"])
+            self.assertEqual(captured["repeat_penalty"], 1.0)
+            # Text-only prompt sends plain string content for broad template compatibility
+            self.assertEqual(captured["messages"][-1]["content"], "Hello")
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+            nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
+
+    def test_mtmd_handler_bypasses_text_only_speculative_on_text_prompt(self):
+        inst = nodes.llama_cpp_instruct_adv()
+        class DummyTextOnlyDraft:
+            supports_predecoded_media = False
+            def clear(self):
+                pass
+        class MockLLM:
+            def __init__(self):
+                self.speculative = DummyTextOnlyDraft()
+                self.observed_spec = "unset"
+            def create_chat_completion(self, messages=None, **kwargs):
+                self.observed_spec = self.speculative
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        mock_llm = MockLLM()
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_handler = nodes.LLAMA_CPP_STORAGE.chat_handler
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        try:
+            cfg = {"n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = mock_llm
+            nodes.LLAMA_CPP_STORAGE.chat_handler = nodes.MTMDChatHandler()
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+            out1, _, _ = inst.process(
+                llama_model=cfg,
+                preset_prompt="Empty - Nothing",
+                custom_prompt="Plain text question",
+                system_prompt="",
+                inference_mode="one by one",
+                max_frames=24,
+                max_size=512,
+                seed=1,
+                force_offload=False,
+                save_states=False,
+                unique_id="mtmd_spec_bypass",
+            )
+            self.assertEqual(out1, "ok")
+            self.assertIsNone(mock_llm.observed_spec)
+            self.assertIsNotNone(mock_llm.speculative)
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+
+    def test_parameters_clamps_non_positive_repeat_penalty(self):
+        params_node = nodes.llama_cpp_parameters()
+        res = params_node.process(repeat_penalty=0.0)[0]
+        self.assertEqual(res["repeat_penalty"], 1.0)
+
 if __name__ == '__main__':
     unittest.main()
 
