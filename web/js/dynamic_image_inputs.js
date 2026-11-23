@@ -52,6 +52,23 @@ function findInsertionIndex(node, prefix) {
     return inputs.length;
 }
 
+function syncInputLinkSlots(node) {
+    if (!node?.graph?.links || !node.inputs) {
+        return;
+    }
+    const links = node.graph.links;
+    for (let i = 0; i < node.inputs.length; i += 1) {
+        const linkId = node.inputs[i]?.link;
+        if (linkId == null) {
+            continue;
+        }
+        const link = links instanceof Map ? links.get(linkId) : links[linkId];
+        if (link && link.target_id === node.id) {
+            link.target_slot = i;
+        }
+    }
+}
+
 function ensureTrailingDynamicInput(node, prefix, type) {
     const dynamicInputs = getDynamicInputs(node, prefix);
     if (dynamicInputs.length >= MAX_SOCKETS) {
@@ -66,6 +83,7 @@ function ensureTrailingDynamicInput(node, prefix, type) {
         node.addInput(inputName, type);
         const newInput = node.inputs.pop();
         node.inputs.splice(insertIdx, 0, newInput);
+        syncInputLinkSlots(node);
     }
 }
 
@@ -78,15 +96,7 @@ function removeInputSafely(node, index) {
         node.disconnectInput(index);
     }
     node.removeInput(index);
-
-    if (node.graph && node.graph.links) {
-        for (const linkId in node.graph.links) {
-            const link = node.graph.links[linkId];
-            if (link && link.target_id === node.id && link.target_slot > index) {
-                link.target_slot -= 1;
-            }
-        }
-    }
+    syncInputLinkSlots(node);
 }
 
 function syncDynamicCategoryInputs(node, prefix, type) {

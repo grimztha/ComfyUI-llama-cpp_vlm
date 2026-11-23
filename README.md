@@ -61,7 +61,7 @@ python -m pip install -r ComfyUI-llama-cpp_vlm/requirements.txt
 ### `llama_cpp_model_loader` (Llama-cpp Model Loader)
 * **`n_ctx`**: Total context length limit (default: `16384`, supports up to `327680`).
 * **`image_min_tokens` / `image_max_tokens`**: Fine-grained vision token allocation per image patch (default: `1024` / `4096`).
-* **`speculative_mode`**: Select speculative mode (`auto`, `draft_dflash`, `draft_dspark`, `ngram_map_k`, `draft_exact`, or `none`).
+* **`speculative_mode`**: Select speculative mode (`auto`, `NGRAM`, `DFlash`, `DFlash2`, `LiliCorr`, `DSpark`, `MTP`, `Eagle3`).
 * **`draft_model`**: Select an optional draft model sidecar (e.g., DFlash/DSpark/MTP) for speculative speedups.
 * **`vram_limit`**: VRAM limit in GB (`-1` = no limit).
 * **`n_batch` / `n_ubatch`**: Logical prompt batch and physical micro-batch size.

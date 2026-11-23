@@ -780,6 +780,228 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         finally:
             nodes.LLAMA_CPP_STORAGE.llm = orig_llm
 
+    def test_mro_init_param_discovery(self):
+        class BaseHandler:
+            def __init__(self, mmproj_path=None, video_no_soundtrack=None, flash_attn=None):
+                pass
+        class SubHandler(BaseHandler):
+            def __init__(self, enable_thinking=True, **kwargs):
+                super().__init__(**kwargs)
+        params = nodes._get_init_param_names(SubHandler)
+        self.assertIn("enable_thinking", params)
+        self.assertIn("mmproj_path", params)
+        self.assertIn("video_no_soundtrack", params)
+        self.assertIn("flash_attn", params)
+
+    def test_flash_attn_and_offload_kqv_false_forwarded(self):
+        loader = nodes.llama_cpp_model_loader()
+        captured = {}
+        def mock_init(self, model_path=None, chat_handler=None, n_gpu_layers=None, n_ctx=None, n_batch=None, n_ubatch=None, flash_attn_type=None, offload_kqv=True, **kwargs):
+            captured["flash_attn_type"] = flash_attn_type
+            captured["offload_kqv"] = offload_kqv
+        orig_init = nodes.Llama.__init__
+        nodes.LLAMA_CPP_STORAGE.current_config = None
+        try:
+            nodes.Llama.__init__ = mock_init
+            loader.loadmodel(
+                model="fake_model.gguf",
+                mmproj="None",
+                chat_handler="None",
+                flash_attn=False,
+                offload_kqv=False,
+            )
+            self.assertEqual(captured["flash_attn_type"], 0)
+            self.assertIs(captured["offload_kqv"], False)
+        finally:
+            nodes.Llama.__init__ = orig_init
+
+    def test_gemma4_think_stripping_and_reasoning_budget_delimiters(self):
+        self.assertEqual(
+            nodes.strip_think_block("<|channel>thought\nReasoning here\n<channel|>Final answer."),
+            "Final answer."
+        )
+        self.assertEqual(
+            nodes.strip_think_block("<|channel>thought\nTruncated reasoning"),
+            ""
+        )
+
+        inst = nodes.llama_cpp_instruct_adv()
+        captured_kwargs = {}
+        class MockGemma4LLM:
+            def create_chat_completion(self, messages=None, seed=None, reasoning_budget=-1, reasoning_start="<think>", reasoning_end="</think>", **kwargs):
+                captured_kwargs["reasoning_budget"] = reasoning_budget
+                captured_kwargs["reasoning_start"] = reasoning_start
+                captured_kwargs["reasoning_end"] = reasoning_end
+                return {"choices": [{"message": {"content": "<|channel>thought\nplan<channel|>Done"}}]}
+
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        try:
+            cfg = {"chat_handler": "Gemma4-Thinking", "n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = MockGemma4LLM()
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+            out1, out2, _ = inst.process(
+                llama_model=cfg,
+                preset_prompt="Empty - Nothing",
+                custom_prompt="Hello",
+                system_prompt="",
+                inference_mode="one by one",
+                max_frames=24,
+                max_size=512,
+                seed=1,
+                force_offload=False,
+                save_states=False,
+                unique_id="g4_test",
+                parameters={"reasoning_budget": 256},
+            )
+            self.assertEqual(out1, "Done")
+            self.assertEqual(out2, ["Done"])
+            self.assertEqual(captured_kwargs["reasoning_budget"], 256)
+            self.assertEqual(captured_kwargs["reasoning_start"], "<|channel>thought\n")
+            self.assertEqual(captured_kwargs["reasoning_end"], "<channel|>")
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+
+    def test_one_by_one_think_isolation_and_usage_accumulation(self):
+        inst = nodes.llama_cpp_instruct_adv()
+        responses = [
+            {"choices": [{"message": {"content": "<think>cut off without closing"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}},
+            {"choices": [{"message": {"content": "<think>ok</think>Second image caption"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 25, "total_tokens": 37}},
+        ]
+        call_idx = {"i": 0}
+        class MockMultiImgLLM:
+            def create_chat_completion(self, messages=None, **kwargs):
+                resp = responses[call_idx["i"]]
+                call_idx["i"] += 1
+                return resp
+
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_handler = nodes.LLAMA_CPP_STORAGE.chat_handler
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        try:
+            cfg = {"n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = MockMultiImgLLM()
+            class DummyHandler:
+                mmproj_path = "fake.gguf"
+            nodes.LLAMA_CPP_STORAGE.chat_handler = DummyHandler()
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+
+            img0 = torch.zeros(1, 32, 32, 4)  # RGBA tensor to also verify RGBA safety
+            img1 = torch.ones(1, 32, 32, 3)
+            out1, out2, uid = inst.process(
+                llama_model=cfg,
+                preset_prompt="Normal - Describe",
+                custom_prompt="Describe",
+                system_prompt="",
+                inference_mode="one by one",
+                max_frames=24,
+                max_size=512,
+                seed=7,
+                force_offload=False,
+                save_states=False,
+                unique_id="multi_img_test",
+                image_0=img0,
+                image_1=img1,
+            )
+            self.assertEqual(out2, ["", "Second image caption"])
+            self.assertIn("Second image caption", out1)
+            stats = nodes.LLAMA_CPP_STATS.get(uid)
+            self.assertEqual(stats["input_tokens"], 22)
+            self.assertEqual(stats["output_tokens"], 45)
+            self.assertEqual(stats["total_tokens"], 67)
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+
+    def test_system_prompt_preserved_when_save_states_toggled_off(self):
+        inst = nodes.llama_cpp_instruct_adv()
+        seen_messages = []
+        class MockLLM:
+            def create_chat_completion(self, messages=None, **kwargs):
+                seen_messages.append(list(messages))
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        try:
+            cfg = {"n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = MockLLM()
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+            nodes.LLAMA_CPP_STORAGE.clean_state(state_id="sys_toggle")
+
+            inst.process(cfg, "Empty - Nothing", "Turn 1", "Be brief.", "one by one", 24, 512, 1, False, True, "sys_toggle")
+            inst.process(cfg, "Empty - Nothing", "Turn 2", "Be brief.", "one by one", 24, 512, 2, False, False, "sys_toggle")
+
+            self.assertEqual(seen_messages[1][0]["role"], "system")
+            self.assertEqual(seen_messages[1][0]["content"], "Be brief.")
+        finally:
+            nodes.LLAMA_CPP_STORAGE.clean_state(state_id="sys_toggle")
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+
+    def test_token_stats_has_hidden_unique_id(self):
+        input_types = nodes.llama_cpp_token_stats.INPUT_TYPES()
+        self.assertIn("hidden", input_types)
+        self.assertEqual(input_types["hidden"].get("unique_id"), "UNIQUE_ID")
+
+    def test_get_safe_model_path_blocks_sibling_prefix_traversal(self):
+        base = os.path.join(REPO_ROOT, "models", "LLM")
+        with self.assertRaises(ValueError):
+            nodes.get_safe_model_path(base, os.path.join("..", "LLM_evil", "secret.gguf"))
+        safe = nodes.get_safe_model_path(base, "model.gguf")
+        self.assertTrue(safe.endswith("model.gguf"))
+
+    def test_bbox_to_mask_and_rgba_segs(self):
+        rgba_img = torch.ones(1, 64, 64, 4)
+        mask = nodes.bbox_to_mask().process([(10, 10, 30, 30)], rgba_img, dilation=2, feather=0)[0]
+        self.assertEqual(tuple(mask.shape), (1, 64, 64))
+        self.assertEqual(float(mask[0, 15, 15]), 1.0)
+        self.assertEqual(float(mask[0, 0, 0]), 0.0)
+
+        segs = nodes.bbox_to_segs().process([(10, 10, 30, 30)], rgba_img, dilation=2, feather=0)[0]
+        self.assertEqual(len(segs[1]), 1)
+        self.assertEqual(segs[1][0].cropped_image.shape[1], 3)
+
+    def test_gguf_layers_fast_parser(self):
+        import struct, tempfile
+        from support.gguf_layers import get_layer_count
+        with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
+            # GGUF v3, 0 tensors, 3 KV pairs: an array before block_count, block_count=48, and a trailing key
+            tf.write(b"GGUF")
+            tf.write(struct.pack("<IQQ", 3, 0, 3))
+            # KV 1: float32 array of 4 elements
+            k1 = b"test.arr"
+            tf.write(struct.pack("<Q", len(k1)) + k1)
+            tf.write(struct.pack("<IIQ", 9, 6, 4) + struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+            # KV 2: qwen3.block_count = 48 (uint32)
+            k2 = b"qwen3.block_count"
+            tf.write(struct.pack("<Q", len(k2)) + k2)
+            tf.write(struct.pack("<II", 4, 48))
+            # KV 3: truncated/unreached trailing bytes (proves early exit works!)
+            tf.write(b"\x00\x00")
+            tmp_path = tf.name
+        try:
+            self.assertEqual(get_layer_count(tmp_path), 48)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_load_model_cleans_up_on_failure(self):
+        loader = nodes.llama_cpp_model_loader()
+        def failing_init(self, **kwargs):
+            raise RuntimeError("simulated OOM")
+        orig_init = nodes.Llama.__init__
+        nodes.LLAMA_CPP_STORAGE.current_config = None
+        try:
+            nodes.Llama.__init__ = failing_init
+            with self.assertRaises(RuntimeError):
+                loader.loadmodel(model="oom_model.gguf", mmproj="None", chat_handler="None")
+            self.assertIsNone(nodes.LLAMA_CPP_STORAGE.llm)
+            self.assertIsNone(nodes.LLAMA_CPP_STORAGE.current_config)
+        finally:
+            nodes.Llama.__init__ = orig_init
+
 if __name__ == '__main__':
     unittest.main()
 

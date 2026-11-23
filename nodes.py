@@ -68,7 +68,39 @@ chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "l
 PLACEHOLDER_PATTERN = re.compile(r'(?:<|\[)(?:Picture|image|img)\s*([0-9]\d*)(?:>|\])', re.IGNORECASE)
 THINK_BLOCK_PATTERN = re.compile(r'<think>.*?</think>', re.DOTALL)
 THINK_BLOCK_UNCLOSED_PATTERN = re.compile(r'<think>.*$', re.DOTALL)
+GEMMA4_THINK_BLOCK_PATTERN = re.compile(r'<\|channel>thought\b.*?<channel\|>', re.DOTALL)
+GEMMA4_THINK_UNCLOSED_PATTERN = re.compile(r'<\|channel>thought\b.*$', re.DOTALL)
 JSON_CODEBLOCK_PATTERN = re.compile(r'^```(?:json)?\s*|\s*```$', re.IGNORECASE | re.MULTILINE)
+
+
+def _get_init_param_names(cls) -> set:
+    """Collect accepted __init__ keyword parameter names across MRO when **kwargs is forwarded."""
+    params = set()
+    if cls is None:
+        return params
+    mro = getattr(cls, "__mro__", (cls,))
+    for base in mro:
+        if base is object:
+            break
+        init_fn = base.__dict__.get("__init__") if hasattr(base, "__dict__") else getattr(base, "__init__", None)
+        if init_fn is None:
+            continue
+        try:
+            sig = inspect.signature(init_fn)
+        except (TypeError, ValueError):
+            continue
+        has_var_kw = False
+        for name, param in sig.parameters.items():
+            if name == "self":
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+            elif param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                params.add(name)
+        if not has_var_kw:
+            break
+    return params
+
 
 def gaussian_filter_2d(image_array: np.ndarray, sigma: float) -> np.ndarray:
     """Apply 2D Gaussian blur filter on a NumPy float32 array without scipy dependency."""
@@ -95,9 +127,26 @@ def get_safe_model_path(base_dir: str, filename: str) -> str:
         return ""
     full_path = os.path.abspath(os.path.join(base_dir, filename))
     base_dir_abs = os.path.abspath(base_dir)
-    if not full_path.startswith(base_dir_abs):
-        raise ValueError(f"Security Alert: Directory traversal detected in model path: '{filename}'")
+    try:
+        if os.path.commonpath([base_dir_abs, full_path]) != base_dir_abs:
+            raise ValueError(f"Security Alert: Directory traversal detected in model path: '{filename}'")
+    except ValueError as e:
+        raise ValueError(f"Security Alert: Directory traversal detected in model path: '{filename}'") from e
     return full_path
+
+
+def _resolve_llm_path(llm_dir: str, filename: str) -> str:
+    """Resolve an LLM/mmproj/draft filename via ComfyUI folder_paths (including extra_model_paths) or safe llm_dir join."""
+    if not filename or filename == "None":
+        return ""
+    if hasattr(folder_paths, "get_full_path"):
+        try:
+            resolved = folder_paths.get_full_path("LLM", filename)
+            if resolved and os.path.isfile(resolved):
+                return os.path.abspath(resolved)
+        except Exception:
+            pass
+    return get_safe_model_path(llm_dir, filename)
 
 if _MTMD:
     chat_handlers.append("DeepSeek-OCR")
@@ -318,7 +367,6 @@ class LLAMA_CPP_STORAGE:
                     raise ValueError(f'Unknown model type: "{chat_handler}"')
         
         cls.clean(clear_all=True)
-        cls.current_config = config.copy()
         model = config["model"]
         mmproj = config["mmproj"]
         chat_handler = config["chat_handler"]
@@ -337,190 +385,208 @@ class LLAMA_CPP_STORAGE:
             if n_ubatch < min_ubatch:
                 print(f"[llama-cpp_vlm] Multimodal handler ({chat_handler}) active. Auto-adjusting n_ubatch from {n_ubatch} to {min_ubatch} for image token evaluation.")
                 n_ubatch = min_ubatch
-            if n_batch < n_ubatch:
-                n_batch = n_ubatch
+        if n_batch < n_ubatch:
+            n_batch = n_ubatch
         
         llm_dir = os.path.join(folder_paths.models_dir, 'LLM')
-        model_path = get_safe_model_path(llm_dir, model)
+        model_path = _resolve_llm_path(llm_dir, model)
         handler = get_chat_handler(chat_handler)
         
+        gguf_layer_size = 0.0
         if vram_limit != -1:
             gguf_layers = get_layer_count(model_path) or 32
             gguf_size = os.path.getsize(model_path) * 1.55 / (1024 ** 3)
             gguf_layer_size = gguf_size / gguf_layers
         
-        if mmproj and mmproj != "None":
-            mmproj_path = get_safe_model_path(llm_dir, mmproj)
-            if chat_handler == "None":
-                raise ValueError('"chat_handler" cannot be None!')
-            
-            if vram_limit != -1:
-                mmproj_size = os.path.getsize(mmproj_path)  * 1.55 / (1024 ** 3)
-                n_gpu_layers = max(1, int((vram_limit - mmproj_size) / gguf_layer_size))
-            
-            print(f"[llama-cpp_vlm] Loading clip:  {mmproj}")
-            
-            handler_params = inspect.signature(handler.__init__).parameters
-            think_mode = "Thinking" in chat_handler
-            kwargs = {"verbose": False}
-            if "mmproj_path" in handler_params:
-                kwargs["mmproj_path"] = mmproj_path
-            else:
-                kwargs["clip_model_path"] = mmproj_path
-            if "chat_format" in handler_params:
-                kwargs["chat_format"] = None
-            if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"]:
-                kwargs["force_reasoning"] = think_mode
-                kwargs["image_max_tokens"] = image_max_tokens
-                kwargs["image_min_tokens"] = image_min_tokens
-            elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Gemma4"]):
-                kwargs["enable_thinking"] = think_mode
+        try:
+            if mmproj and mmproj != "None":
+                mmproj_path = _resolve_llm_path(llm_dir, mmproj)
+                if chat_handler == "None":
+                    raise ValueError('"chat_handler" cannot be None!')
+                
+                if vram_limit != -1 and gguf_layer_size > 0:
+                    mmproj_size = os.path.getsize(mmproj_path) * 1.55 / (1024 ** 3)
+                    n_gpu_layers = max(1, int((vram_limit - mmproj_size) / gguf_layer_size))
+                
+                print(f"[llama-cpp_vlm] Loading clip:  {mmproj}")
+                
+                handler_params = _get_init_param_names(handler)
+                think_mode = "Thinking" in chat_handler
+                kwargs = {"verbose": False}
+                if "mmproj_path" in handler_params:
+                    kwargs["mmproj_path"] = mmproj_path
+                else:
+                    kwargs["clip_model_path"] = mmproj_path
+                if "chat_format" in handler_params:
+                    kwargs["chat_format"] = None
+                if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"] and "force_reasoning" in handler_params:
+                    kwargs["force_reasoning"] = think_mode
+                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Gemma4"]) and "enable_thinking" in handler_params:
+                    kwargs["enable_thinking"] = think_mode
 
-            if _MTMD:
-                kwargs["image_max_tokens"] = image_max_tokens
-                kwargs["image_min_tokens"] = image_min_tokens
+                if _MTMD or "image_max_tokens" in handler_params:
+                    if not handler_params or "image_max_tokens" in handler_params:
+                        kwargs["image_max_tokens"] = image_max_tokens
+                if _MTMD or "image_min_tokens" in handler_params:
+                    if not handler_params or "image_min_tokens" in handler_params:
+                        kwargs["image_min_tokens"] = image_min_tokens
 
-            if "video_ffmpeg_bin_dir" in handler_params:
-                ffmpeg_env = os.environ.get("LLAMA_CPP_FFMPEG_DIR") or os.environ.get("FFMPEG_BIN_DIR")
-                if ffmpeg_env and os.path.isdir(ffmpeg_env):
-                    kwargs["video_ffmpeg_bin_dir"] = ffmpeg_env
+                if "flash_attn" in handler_params:
+                    kwargs["flash_attn"] = bool(config.get("flash_attn", True))
 
-            if "video_no_soundtrack" in handler_params:
-                no_audio_env = os.environ.get("LLAMA_CPP_VIDEO_NO_SOUNDTRACK")
-                if no_audio_env is not None:
-                    kwargs["video_no_soundtrack"] = no_audio_env.strip().lower() in ("1", "true", "yes")
+                if "video_ffmpeg_bin_dir" in handler_params:
+                    ffmpeg_env = os.environ.get("LLAMA_CPP_FFMPEG_DIR") or os.environ.get("FFMPEG_BIN_DIR")
+                    if ffmpeg_env and os.path.isdir(ffmpeg_env):
+                        kwargs["video_ffmpeg_bin_dir"] = ffmpeg_env
 
-            try:
-                cls.chat_handler = handler(**kwargs)
-            except Exception as e:
-                raise RuntimeError(f"{e}\nPlease update llama-cpp-python from 'https://github.com/JamePeng/llama-cpp-python/releases'")
+                if "video_no_soundtrack" in handler_params:
+                    no_audio_env = os.environ.get("LLAMA_CPP_VIDEO_NO_SOUNDTRACK")
+                    if no_audio_env is not None:
+                        kwargs["video_no_soundtrack"] = no_audio_env.strip().lower() in ("1", "true", "yes")
 
-        else:
-            if vram_limit != -1:
-                n_gpu_layers = max(1, int(vram_limit / gguf_layer_size))
-            if handler is not None:
-                cls.chat_handler = handler(verbose=False)
-            else:
-                cls.chat_handler = None
-        
-        print(f"[llama-cpp_vlm] Loading model: {model}")
-        print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
-        llama_init_params = inspect.signature(Llama.__init__).parameters
-        
-        llama_kwargs = {
-            "model_path": model_path,
-            "chat_handler": cls.chat_handler,
-            "n_gpu_layers": n_gpu_layers,
-            "n_ctx": n_ctx,
-            "n_batch": n_batch,
-            "n_ubatch": n_ubatch,
-            "verbose": False
-        }
-        
-        if config.get("flash_attn", True):
-            if "flash_attn" in llama_init_params:
-                llama_kwargs["flash_attn"] = True
-            elif "flash_attn_type" in llama_init_params:
-                llama_kwargs["flash_attn_type"] = 1
-
-        if config.get("offload_kqv", True) and "offload_kqv" in llama_init_params:
-            llama_kwargs["offload_kqv"] = True
-
-        kv_cache_type = config.get("kv_cache_type", "f16")
-        if kv_cache_type != "f16":
-            type_map = {"f16": 1, "q4_0": 2, "q8_0": 8}
-            kv_val = type_map.get(kv_cache_type, 1)
-            if "type_k" in llama_init_params:
-                llama_kwargs["type_k"] = kv_val
-            if "type_v" in llama_init_params:
-                llama_kwargs["type_v"] = kv_val
-
-        n_threads = config.get("n_threads", 0)
-        if n_threads > 0 and "n_threads" in llama_init_params:
-            llama_kwargs["n_threads"] = n_threads
-            
-        enable_mtp = config.get("enable_mtp", False)
-        speculative_mode = config.get("speculative_mode", "auto")
-        draft_model = config.get("draft_model", "None")
-        draft_model_path = ""
-        if draft_model and draft_model != "None":
-            draft_model_path = get_safe_model_path(llm_dir, draft_model)
-
-        has_spec = enable_mtp or (speculative_mode != "auto") or bool(draft_model_path)
-        if has_spec:
-            try:
-                from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
-                resolved_type = None
-
-                if speculative_mode == "DFlash":
-                    resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", None)
-                elif speculative_mode == "DFlash2":
-                    resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH2", getattr(SpeculativeType, "DRAFT_DFLASH", None))
-                elif speculative_mode == "LiliCorr":
-                    resolved_type = getattr(SpeculativeType, "DRAFT_LILICORR", getattr(SpeculativeType, "DRAFT_DFLASH", None))
-                elif speculative_mode == "DSpark":
-                    resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", None)
-                elif speculative_mode == "MTP":
-                    resolved_type = getattr(SpeculativeType, "DRAFT_MTP", None)
-                elif speculative_mode in ("Eagle", "Eagle3"):
-                    resolved_type = getattr(SpeculativeType, "DRAFT_EAGLE3", None)
-                elif speculative_mode == "NGRAM":
-                    resolved_type = getattr(SpeculativeType, "NGRAM_MAP_K", None)
-                elif speculative_mode == "auto":
-                    if draft_model_path:
-                        dm_lower = draft_model.lower()
-                        if "dspark" in dm_lower:
-                            resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", SpeculativeType.DRAFT_DFLASH)
-                        elif "mtp" in dm_lower:
-                            resolved_type = getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.DRAFT_DFLASH)
-                        elif "eagle" in dm_lower:
-                            resolved_type = getattr(SpeculativeType, "DRAFT_EAGLE3", SpeculativeType.DRAFT_DFLASH)
-                        elif "lilicorr" in dm_lower or "nemotron" in dm_lower:
-                            resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", SpeculativeType.DRAFT_DFLASH)
-                        else:
-                            resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.NGRAM_MAP_K))
-                    elif enable_mtp:
-                        resolved_type = SpeculativeType.NGRAM_MAP_K
-
-                if resolved_type is not None and resolved_type != SpeculativeType.NONE:
-                    spec_kwargs = {"spec_type": resolved_type}
-                    if draft_model_path and resolved_type in {
-                        getattr(SpeculativeType, "DRAFT_DFLASH", None),
-                        getattr(SpeculativeType, "DRAFT_DFLASH2", None),
-                        getattr(SpeculativeType, "DRAFT_LILICORR", None),
-                        getattr(SpeculativeType, "DRAFT_DSPARK", None),
-                        getattr(SpeculativeType, "DRAFT_MTP", None),
-                        getattr(SpeculativeType, "DRAFT_EAGLE3", None),
-                        getattr(SpeculativeType, "DRAFT_SIMPLE", None),
-                    }:
-                        spec_kwargs["draft_model_path"] = draft_model_path
-                        spec_kwargs["draft_n_max"] = 8
-
-                    if "speculative" in llama_init_params:
-                        llama_kwargs["speculative"] = SpecConfig(**spec_kwargs)
-                        print(f"[llama-cpp_vlm] Speculative Decoding enabled using SpecConfig ({resolved_type.name})"
-                              f"{f' with draft model: {draft_model}' if draft_model_path else ''}.")
-                        if (mmproj and mmproj != "None") and draft_model_path:
-                            if resolved_type == getattr(SpeculativeType, "DRAFT_MTP", None):
-                                print(f"[llama-cpp_vlm] Note: MTP draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
-                                      "llama-cpp-python 0.4.3+ supports MTMD multimodal image chat with MTP speculative decoding.")
-                            else:
-                                print(f"[llama-cpp_vlm] Note: Draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
-                                      "Draft sidecars without media support (e.g. DFlash, DSpark, Eagle) accelerate text generation and are automatically bypassed when processing multimodal inputs.")
-                    else:
-                        from llama_cpp.llama_speculative import LlamaNGramMapDecoding
-                        llama_kwargs["draft_model"] = LlamaNGramMapDecoding(spec_type=resolved_type)
-                        print(f"[llama-cpp_vlm] Speculative Decoding enabled using LlamaNGramMapDecoding ({resolved_type.name}).")
-            except Exception as e:
-                # Fallback for older llama-cpp-python versions
                 try:
-                    from llama_cpp.llama_speculative import LlamaNGramMapDecoding
-                    llama_kwargs["draft_model"] = LlamaNGramMapDecoding()
-                    print(f"[llama-cpp_vlm] Speculative Decoding fallback to legacy LlamaNGramMapDecoding: {e}")
-                except Exception as e2:
-                    print(f"[llama-cpp_vlm] Warning: Speculative decoding failed to initialize: {e} / {e2}")
+                    cls.chat_handler = handler(**kwargs)
+                except Exception as e:
+                    raise RuntimeError(f"{e}\nPlease update llama-cpp-python from 'https://github.com/JamePeng/llama-cpp-python/releases'") from e
 
-        cls.llm = Llama(**llama_kwargs)
+            else:
+                if vram_limit != -1 and gguf_layer_size > 0:
+                    n_gpu_layers = max(1, int(vram_limit / gguf_layer_size))
+                if handler is not None:
+                    is_mtmd_handler = _MTMD and isinstance(handler, type) and issubclass(handler, MTMDChatHandler)
+                    if is_mtmd_handler:
+                        print(f"[llama-cpp_vlm] Note: mmproj is 'None'; skipping MTMD chat_handler '{chat_handler}' and using the model's built-in chat template.")
+                        cls.chat_handler = None
+                    else:
+                        try:
+                            cls.chat_handler = handler(verbose=False)
+                        except (ValueError, TypeError) as e:
+                            print(f"[llama-cpp_vlm] Note: chat_handler '{chat_handler}' requires mmproj ({e}); falling back to the model's built-in chat template.")
+                            cls.chat_handler = None
+                else:
+                    cls.chat_handler = None
+            
+            print(f"[llama-cpp_vlm] Loading model: {model}")
+            print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
+            llama_init_params = inspect.signature(Llama.__init__).parameters
+            
+            llama_kwargs = {
+                "model_path": model_path,
+                "chat_handler": cls.chat_handler,
+                "n_gpu_layers": n_gpu_layers,
+                "n_ctx": n_ctx,
+                "n_batch": n_batch,
+                "n_ubatch": n_ubatch,
+                "verbose": False
+            }
+            
+            flash_attn_enabled = bool(config.get("flash_attn", True))
+            if "flash_attn" in llama_init_params:
+                llama_kwargs["flash_attn"] = flash_attn_enabled
+            elif "flash_attn_type" in llama_init_params:
+                llama_kwargs["flash_attn_type"] = 1 if flash_attn_enabled else 0
+
+            if "offload_kqv" in llama_init_params:
+                llama_kwargs["offload_kqv"] = bool(config.get("offload_kqv", True))
+
+            kv_cache_type = config.get("kv_cache_type", "f16")
+            if kv_cache_type != "f16":
+                type_map = {"f16": 1, "q4_0": 2, "q8_0": 8}
+                kv_val = type_map.get(kv_cache_type, 1)
+                if "type_k" in llama_init_params:
+                    llama_kwargs["type_k"] = kv_val
+                if "type_v" in llama_init_params:
+                    llama_kwargs["type_v"] = kv_val
+
+            n_threads = config.get("n_threads", 0)
+            if n_threads > 0 and "n_threads" in llama_init_params:
+                llama_kwargs["n_threads"] = n_threads
+                
+            speculative_mode = config.get("speculative_mode", "auto")
+            draft_model = config.get("draft_model", "None")
+            draft_model_path = ""
+            if draft_model and draft_model != "None":
+                draft_model_path = _resolve_llm_path(llm_dir, draft_model)
+
+            has_spec = enable_mtp or (speculative_mode != "auto") or bool(draft_model_path)
+            if has_spec:
+                try:
+                    from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
+                    resolved_type = None
+
+                    if speculative_mode == "DFlash":
+                        resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", None)
+                    elif speculative_mode == "DFlash2":
+                        resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH2", getattr(SpeculativeType, "DRAFT_DFLASH", None))
+                    elif speculative_mode == "LiliCorr":
+                        resolved_type = getattr(SpeculativeType, "DRAFT_LILICORR", getattr(SpeculativeType, "DRAFT_DFLASH", None))
+                    elif speculative_mode == "DSpark":
+                        resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", None)
+                    elif speculative_mode == "MTP":
+                        resolved_type = getattr(SpeculativeType, "DRAFT_MTP", None)
+                    elif speculative_mode in ("Eagle", "Eagle3"):
+                        resolved_type = getattr(SpeculativeType, "DRAFT_EAGLE3", None)
+                    elif speculative_mode == "NGRAM":
+                        resolved_type = getattr(SpeculativeType, "NGRAM_MAP_K", None)
+                    elif speculative_mode == "auto":
+                        if draft_model_path:
+                            dm_lower = draft_model.lower()
+                            if "dspark" in dm_lower:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", SpeculativeType.DRAFT_DFLASH)
+                            elif "mtp" in dm_lower:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.DRAFT_DFLASH)
+                            elif "eagle" in dm_lower:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_EAGLE3", SpeculativeType.DRAFT_DFLASH)
+                            elif "lilicorr" in dm_lower or "nemotron" in dm_lower:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", SpeculativeType.DRAFT_DFLASH)
+                            else:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.NGRAM_MAP_K))
+                        elif enable_mtp:
+                            resolved_type = SpeculativeType.NGRAM_MAP_K
+
+                    if resolved_type is not None and resolved_type != SpeculativeType.NONE:
+                        spec_kwargs = {"spec_type": resolved_type}
+                        if draft_model_path and resolved_type in {
+                            getattr(SpeculativeType, "DRAFT_DFLASH", None),
+                            getattr(SpeculativeType, "DRAFT_DFLASH2", None),
+                            getattr(SpeculativeType, "DRAFT_LILICORR", None),
+                            getattr(SpeculativeType, "DRAFT_DSPARK", None),
+                            getattr(SpeculativeType, "DRAFT_MTP", None),
+                            getattr(SpeculativeType, "DRAFT_EAGLE3", None),
+                            getattr(SpeculativeType, "DRAFT_SIMPLE", None),
+                        }:
+                            spec_kwargs["draft_model_path"] = draft_model_path
+                            spec_kwargs["draft_n_max"] = 8
+
+                        if "speculative" in llama_init_params:
+                            llama_kwargs["speculative"] = SpecConfig(**spec_kwargs)
+                            print(f"[llama-cpp_vlm] Speculative Decoding enabled using SpecConfig ({resolved_type.name})"
+                                  f"{f' with draft model: {draft_model}' if draft_model_path else ''}.")
+                            if (mmproj and mmproj != "None") and draft_model_path:
+                                if resolved_type == getattr(SpeculativeType, "DRAFT_MTP", None):
+                                    print(f"[llama-cpp_vlm] Note: MTP draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
+                                          "llama-cpp-python 0.4.3+ supports MTMD multimodal image chat with MTP speculative decoding.")
+                                else:
+                                    print(f"[llama-cpp_vlm] Note: Draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
+                                          "Draft sidecars without media support (e.g. DFlash, DFlash2, LiliCorr, DSpark, Eagle3) accelerate text generation and are automatically bypassed when processing multimodal inputs.")
+                        else:
+                            from llama_cpp.llama_speculative import LlamaNGramMapDecoding
+                            llama_kwargs["draft_model"] = LlamaNGramMapDecoding(spec_type=resolved_type)
+                            print(f"[llama-cpp_vlm] Speculative Decoding enabled using LlamaNGramMapDecoding ({resolved_type.name}).")
+                except Exception as e:
+                    # Fallback for older llama-cpp-python versions
+                    try:
+                        from llama_cpp.llama_speculative import LlamaNGramMapDecoding
+                        llama_kwargs["draft_model"] = LlamaNGramMapDecoding()
+                        print(f"[llama-cpp_vlm] Speculative Decoding fallback to legacy LlamaNGramMapDecoding: {e}")
+                    except Exception as e2:
+                        print(f"[llama-cpp_vlm] Warning: Speculative decoding failed to initialize: {e} / {e2}")
+
+            cls.llm = Llama(**llama_kwargs)
+            cls.current_config = config.copy()
+        except Exception:
+            cls.clean()
+            raise
 
 class LLAMA_CPP_STATS:
     """Storage for per-request token usage and timing statistics."""
@@ -552,8 +618,17 @@ if not hasattr(mm, "unload_all_models_backup"):
     mm.unload_all_models = patched_unload_all_models
     print("[llama-cpp_vlm] Model cleanup hook applied!")
 
-llm_extensions = ['.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf']
-folder_paths.folder_names_and_paths["LLM"] = ([os.path.join(folder_paths.models_dir, "LLM")], llm_extensions)
+llm_extensions = {'.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf'}
+_default_llm_dir = os.path.join(folder_paths.models_dir, "LLM")
+if "LLM" in folder_paths.folder_names_and_paths:
+    _existing_paths, _existing_exts = folder_paths.folder_names_and_paths["LLM"]
+    _merged_paths = list(_existing_paths)
+    if _default_llm_dir not in _merged_paths:
+        _merged_paths.append(_default_llm_dir)
+    _merged_exts = set(_existing_exts) | llm_extensions if isinstance(_existing_exts, (set, list, tuple)) else llm_extensions
+    folder_paths.folder_names_and_paths["LLM"] = (_merged_paths, _merged_exts)
+else:
+    folder_paths.folder_names_and_paths["LLM"] = ([_default_llm_dir], llm_extensions)
 preset_prompts = {
     "Empty - Nothing": "",
     "Normal - Describe": "Describe this @.",
@@ -572,8 +647,24 @@ preset_prompts = {
 }
 preset_tags = list(preset_prompts.keys())
 
+def _tensor_to_uint8_rgb(image) -> np.ndarray:
+    """Convert a ComfyUI IMAGE tensor or array to an HxWx3 uint8 RGB NumPy array."""
+    if hasattr(image, "ndim") and image.ndim == 4:
+        image = image.squeeze(0) if image.shape[0] == 1 else image[0]
+    arr = image.detach().cpu().numpy() if hasattr(image, "detach") else (image.cpu().numpy() if hasattr(image, "cpu") else np.asarray(image))
+    img_np = np.clip(255.0 * arr, 0, 255).astype(np.uint8)
+    if img_np.ndim == 2:
+        img_np = np.stack([img_np] * 3, axis=-1)
+    elif img_np.ndim == 3 and img_np.shape[-1] == 1:
+        img_np = np.repeat(img_np, 3, axis=-1)
+    elif img_np.ndim == 3 and img_np.shape[-1] > 3:
+        img_np = img_np[..., :3]
+    return img_np
+
 def image2base64(image):
     img = Image.fromarray(image)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     buffered = io.BytesIO()
     img.save(buffered, format="JPEG", quality=85)
     img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
@@ -592,16 +683,14 @@ def parse_json(json_str):
     return parsed
 
 def scale_image(image: torch.Tensor, max_size: int = 128):
-    if hasattr(image, "ndim") and image.ndim == 4:
-        image = image.squeeze(0) if image.shape[0] == 1 else image[0]
-    img_np = np.clip(255.0 * (image.cpu().numpy() if hasattr(image, "cpu") else np.asarray(image)), 0, 255).astype(np.uint8)
-    if img_np.ndim == 2:
-        img_np = np.stack([img_np] * 3, axis=-1)
+    img_np = _tensor_to_uint8_rgb(image)
     img_pil = Image.fromarray(img_np)
     
     w, h = img_pil.size
     scale = min(max_size / max(w, h), 1.0) if max(w, h) > 0 else 1.0
     new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+    if new_w == w and new_h == h:
+        return img_np
     img_resized = img_pil.resize((new_w, new_h), Image.Resampling.LANCZOS)
     
     return np.array(img_resized)
@@ -644,12 +733,7 @@ def get_valid_video_source(video_path: str) -> str:
     return ""
 
 def qwen3bbox(image, json):
-    if hasattr(image, "ndim") and image.ndim == 4:
-        image = image.squeeze(0) if image.shape[0] == 1 else image[0]
-    img_np = np.clip(255.0 * (image.cpu().numpy() if hasattr(image, "cpu") else np.asarray(image)), 0, 255).astype(np.uint8)
-    if img_np.ndim == 2:
-        img_np = np.stack([img_np] * 3, axis=-1)
-    img = Image.fromarray(img_np)
+    img = Image.fromarray(_tensor_to_uint8_rgb(image))
     bboxes = []
     for item in json:
         if not isinstance(item, dict) or "bbox_2d" not in item:
@@ -665,12 +749,7 @@ def qwen3bbox(image, json):
 
 def draw_bbox(image, json, mode):
     label_colors = {}
-    if hasattr(image, "ndim") and image.ndim == 4:
-        image = image.squeeze(0) if image.shape[0] == 1 else image[0]
-    img_np = np.clip(255.0 * (image.cpu().numpy() if hasattr(image, "cpu") else np.asarray(image)), 0, 255).astype(np.uint8)
-    if img_np.ndim == 2:
-        img_np = np.stack([img_np] * 3, axis=-1)
-    img = Image.fromarray(img_np)
+    img = Image.fromarray(_tensor_to_uint8_rgb(image))
     draw = ImageDraw.Draw(img)
     
     for item in json:
@@ -705,11 +784,13 @@ def draw_bbox(image, json, mode):
     return torch.from_numpy(np.array(img).astype(np.float32) / 255.0).unsqueeze(0)
 
 def strip_think_block(text: str) -> str:
-    """Sanitize output text by stripping reasoning <think>...</think> blocks."""
+    """Sanitize output text by stripping reasoning <think>...</think> and Gemma 4 <|channel>thought...<channel|> blocks."""
     if not text:
         return ""
     cleaned = THINK_BLOCK_PATTERN.sub('', text)
     cleaned = THINK_BLOCK_UNCLOSED_PATTERN.sub('', cleaned)
+    cleaned = GEMMA4_THINK_BLOCK_PATTERN.sub('', cleaned)
+    cleaned = GEMMA4_THINK_UNCLOSED_PATTERN.sub('', cleaned)
     return cleaned.strip()
 
 def _flatten_image_tensors(val) -> list:
@@ -1002,7 +1083,7 @@ class llama_cpp_instruct_adv:
         watchdog = threading.Thread(target=_abort_watchdog, daemon=True)
         watchdog.start()
         try:
-            return LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **final_params)
+            result = LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **final_params)
         except Exception as e:
             err_name = type(e).__name__
             err_str = str(e).lower()
@@ -1019,9 +1100,62 @@ class llama_cpp_instruct_adv:
         finally:
             stop_monitor.set()
             watchdog.join(timeout=0.5)
-            if mm.processing_interrupted() or aborted_by_watchdog.is_set():
-                self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
-                raise mm.InterruptProcessingException()
+
+        if mm.processing_interrupted() or aborted_by_watchdog.is_set():
+            self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
+            raise mm.InterruptProcessingException()
+        return result
+
+    def _handle_completion_error(self, e: Exception, is_direct_video: bool = False):
+        """Translate abort, context-limit, ffmpeg, and decode errors into user-friendly exceptions."""
+        err_str = str(e)
+        err_lower = err_str.lower()
+        if (
+            isinstance(e, mm.InterruptProcessingException)
+            or type(e).__name__ == "LlamaDecodeAbort"
+            or (LlamaDecodeAbort is not None and isinstance(e, LlamaDecodeAbort))
+            or "llama_decode aborted" in err_lower
+        ):
+            self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
+            raise mm.InterruptProcessingException() from e
+
+        n_ctx = (LLAMA_CPP_STORAGE.current_config or {}).get("n_ctx", 8192)
+        if (
+            "context limit" in err_lower
+            or "eval_chunk_single" in err_lower
+            or "failed to find a memory slot" in err_lower
+            or "error code 1" in err_lower
+        ):
+            if is_direct_video:
+                raise RuntimeError(
+                    f"Multimodal Context Limit Exceeded ({e}).\n\n"
+                    f"Your prompt and video generated more tokens than n_ctx={n_ctx}.\n"
+                    f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node."
+                ) from e
+            raise RuntimeError(
+                f"Multimodal Context Limit Exceeded ({e}).\n\n"
+                f"Your prompt and images generated more tokens than n_ctx={n_ctx}.\n"
+                f"Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
+                f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node (e.g. from {n_ctx} to 16384 or 32768)."
+            ) from e
+
+        if is_direct_video and "ffmpeg" in err_lower:
+            raise RuntimeError(
+                f"Direct Video Decoding Error ({e}).\n\n"
+                "Direct video processing requires 'ffmpeg' and 'ffprobe' installed and available on system PATH.\n"
+                "Alternatively, load the video frames with a ComfyUI video loader node (e.g. VHS Load Video) and connect to video_0."
+            ) from e
+
+        if (
+            "llama_decode failed" in err_lower
+            or "invalid input batch" in err_lower
+            or "invalid negative token id" in err_lower
+        ):
+            raise RuntimeError(
+                f"Llama Decode Error ({e}).\n\n"
+                "If speculative decoding is enabled, note that text-only draft sidecars (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) cannot process multimodal inputs, whereas MTP and N-gram are supported in llama-cpp-python 0.4.3+."
+            ) from e
+        raise e
     
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode, max_frames, max_size, seed, force_offload, save_states, unique_id, parameters=None, video_path="", **kwargs):
         # Support positional calling if called positionally matching INPUT_TYPES order (llama_model, video_path, preset_prompt, ...)
@@ -1036,7 +1170,7 @@ class llama_cpp_instruct_adv:
         # Start timing for token statistics
         start_time = time.monotonic()
 
-        if not LLAMA_CPP_STORAGE.llm:
+        if not LLAMA_CPP_STORAGE.llm or (isinstance(llama_model, dict) and LLAMA_CPP_STORAGE.current_config != llama_model):
             LLAMA_CPP_STORAGE.load_model(llama_model)
         
         if parameters is None:
@@ -1066,12 +1200,14 @@ class llama_cpp_instruct_adv:
             if save_states:
                 try:
                     print(f"[llama-cpp_vlm] Loading state and history id={uid}...")
-                    messages = LLAMA_CPP_STORAGE.messages.get(f"{uid}", [])
+                    messages = list(LLAMA_CPP_STORAGE.messages.get(f"{uid}", []))
                 except Exception as e:
                     print(f"[llama-cpp_vlm] Failed to load history: {e}")
                     messages = []
             else:
                 messages = []
+            if not messages and system_prompts.strip():
+                messages.append({"role": "system", "content": system_prompts})
         out1 = ""
         out2 = []
         user_content = []
@@ -1079,9 +1215,9 @@ class llama_cpp_instruct_adv:
         if custom_prompt.strip() and "*" not in preset_prompt:
             prompt_text = custom_prompt.strip()
         else:
-            prompt_text = preset_prompts[preset_prompt].replace("#", custom_prompt.strip()).replace("@", "video" if video_input else "image")
+            prompt_text = preset_prompts.get(preset_prompt, "").replace("#", custom_prompt.strip()).replace("@", "video" if video_input else "image")
             
-        # Collect all image inputs from image_0..image_7 (and images if provided)
+        # Collect all image inputs from image_0..image_8 (and images/video_0..video_8 if provided)
         all_images = collect_image_inputs(kwargs)
 
         placeholders = list(PLACEHOLDER_PATTERN.finditer(prompt_text))
@@ -1089,6 +1225,15 @@ class llama_cpp_instruct_adv:
 
         completion_params = inspect.signature(LLAMA_CPP_STORAGE.llm.create_chat_completion).parameters
         final_params = {k: v for k, v in _parameters.items() if k in completion_params}
+        if "presence_penalty" in _parameters and "presence_penalty" not in completion_params and "present_penalty" in completion_params:
+            final_params["present_penalty"] = _parameters["presence_penalty"]
+
+        active_chat_handler = (LLAMA_CPP_STORAGE.current_config or {}).get("chat_handler", "")
+        if "reasoning_budget" in final_params and active_chat_handler == "Gemma4-Thinking":
+            if "reasoning_start" in completion_params and "reasoning_start" not in final_params:
+                final_params["reasoning_start"] = "<|channel>thought\n"
+            if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
+                final_params["reasoning_end"] = "<channel|>"
 
         # Check if the dialogue involves multimodal media (images/videos)
         has_media = len(all_images) > 0 or bool(valid_video_source) or any(
@@ -1117,6 +1262,22 @@ class llama_cpp_instruct_adv:
             print(f"[llama-cpp_vlm] Multimodal input detected: speculative engine '{engine_str}' is text-only; automatically bypassing speculation for this multimodal request.")
             LLAMA_CPP_STORAGE.llm.speculative = None
 
+        input_tokens = 0
+        output_tokens = 0
+        total_tokens = 0
+
+        def _accumulate_usage(resp):
+            nonlocal input_tokens, output_tokens, total_tokens
+            try:
+                if isinstance(resp, dict):
+                    usage = resp.get("usage")
+                    if isinstance(usage, dict):
+                        input_tokens += usage.get("prompt_tokens", 0) or 0
+                        output_tokens += usage.get("completion_tokens", 0) or 0
+                        total_tokens += usage.get("total_tokens", 0) or 0
+            except Exception as e:
+                print(f"[llama-cpp_vlm] Warning extracting token usage: {e}")
+
         try:
             if valid_video_source:
                 h = LLAMA_CPP_STORAGE.chat_handler
@@ -1131,30 +1292,10 @@ class llama_cpp_instruct_adv:
                 try:
                     output = self.run_chat_completion_with_abort(messages=messages, seed=active_seed, **final_params)
                 except Exception as e:
-                    if (
-                        isinstance(e, mm.InterruptProcessingException)
-                        or type(e).__name__ == "LlamaDecodeAbort"
-                        or (LlamaDecodeAbort is not None and isinstance(e, LlamaDecodeAbort))
-                        or "llama_decode aborted" in str(e).lower()
-                    ):
-                        self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
-                        raise mm.InterruptProcessingException() from e
-                    err_str = str(e)
-                    if "context limit" in err_str.lower() or "eval_chunk_single" in err_str.lower() or "failed to find a memory slot" in err_str.lower() or "error code 1" in err_str.lower():
-                        raise RuntimeError(
-                            f"Multimodal Context Limit Exceeded ({e}).\n\n"
-                            f"Your prompt and video generated more tokens than n_ctx={LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)}.\n"
-                            f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node."
-                        ) from e
-                    if "ffmpeg" in err_str.lower():
-                        raise RuntimeError(
-                            f"Direct Video Decoding Error ({e}).\n\n"
-                            "Direct video processing requires 'ffmpeg' and 'ffprobe' installed and available on system PATH.\n"
-                            "Alternatively, load the video frames with a ComfyUI video loader node (e.g. VHS Load Video) and connect to video_0."
-                        ) from e
-                    raise e
+                    self._handle_completion_error(e, is_direct_video=True)
+                _accumulate_usage(output)
                 content = output['choices'][0]['message'].get('content', '') or ''
-                out1 = content.removeprefix(": ").lstrip()
+                out1 = strip_think_block(content.removeprefix(": ").lstrip())
                 out2 = [out1]
 
             elif len(all_images) > 0:
@@ -1163,7 +1304,7 @@ class llama_cpp_instruct_adv:
                 if h_path is None:
                      raise ValueError("Image input detected, but the loaded model is not configured with a mmproj module.")
                     
-                n_ctx = LLAMA_CPP_STORAGE.current_config.get("n_ctx", 8192) if LLAMA_CPP_STORAGE.current_config else 8192
+                n_ctx = (LLAMA_CPP_STORAGE.current_config or {}).get("n_ctx", 8192)
                 est_tokens = len(system_prompts) // 3 + len(prompt_text) // 3 + (len(all_images) * 1024)
                 if est_tokens > n_ctx * 0.9:
                     print(f"[llama-cpp_vlm] Warning: Estimated prompt + multi-image tokens ({est_tokens}) close to or exceeding n_ctx ({n_ctx}). Consider increasing n_ctx in model loader.")
@@ -1180,12 +1321,7 @@ class llama_cpp_instruct_adv:
                     for i, image in enumerate(cqdm(frames)):
                         if mm.processing_interrupted():
                             raise mm.InterruptProcessingException()
-                        if image.ndim == 4:
-                            image = image.squeeze(0)
-                        img_np = np.clip(255.0 * image.cpu().numpy(), 0, 255).astype(np.uint8)
-                        if img_np.ndim == 2:
-                            img_np = np.stack([img_np] * 3, axis=-1)
-                        data = image2base64(img_np)
+                        data = image2base64(_tensor_to_uint8_rgb(image))
                         
                         frame_user_content = [
                             {"type": "text", "text": prompt_text},
@@ -1196,30 +1332,10 @@ class llama_cpp_instruct_adv:
                         try:
                             output = self.run_chat_completion_with_abort(messages=frame_messages, seed=frame_seed, **final_params)
                         except Exception as e:
-                            if (
-                                isinstance(e, mm.InterruptProcessingException)
-                                or type(e).__name__ == "LlamaDecodeAbort"
-                                or (LlamaDecodeAbort is not None and isinstance(e, LlamaDecodeAbort))
-                                or "llama_decode aborted" in str(e).lower()
-                            ):
-                                self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
-                                raise mm.InterruptProcessingException() from e
-                            err_str = str(e)
-                            if "context limit" in err_str.lower() or "eval_chunk_single" in err_str.lower() or "failed to find a memory slot" in err_str.lower() or "error code 1" in err_str.lower():
-                                raise RuntimeError(
-                                    f"Multimodal Context Limit Exceeded ({e}).\n\n"
-                                    f"Your prompt and image generated more tokens than n_ctx={LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)}.\n"
-                                    f"Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
-                                    f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node (e.g. from {LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)} to 16384 or 32768)."
-                                ) from e
-                            if "llama_decode failed" in err_str.lower() or "invalid input batch" in err_str.lower():
-                                raise RuntimeError(
-                                    f"Llama Decode Error ({e}).\n\n"
-                                    "If using a draft sidecar model (DFlash/DSpark/MTP), note that llama.cpp draft sidecars are text-only."
-                                ) from e
-                            raise e
+                            self._handle_completion_error(e)
+                        _accumulate_usage(output)
                         content = output['choices'][0]['message'].get('content', '') or ''
-                        text = content.removeprefix(": ").lstrip()
+                        text = strip_think_block(content.removeprefix(": ").lstrip())
                         out2.append(text)
                         if len(frames) > 1:
                             tmp_list.append(f"====== Image {i+1} ======")
@@ -1232,12 +1348,7 @@ class llama_cpp_instruct_adv:
                         if len(frames) > 1:
                             data = image2base64(scale_image(img, max_size))
                         else:
-                            if img.ndim == 4:
-                                img = img.squeeze(0)
-                            img_np = np.clip(255.0 * img.cpu().numpy(), 0, 255).astype(np.uint8)
-                            if img_np.ndim == 2:
-                                img_np = np.stack([img_np] * 3, axis=-1)
-                            data = image2base64(img_np)
+                            data = image2base64(_tensor_to_uint8_rgb(img))
                         base64_frames.append(f"data:image/jpeg;base64,{data}")
 
                     if placeholders:
@@ -1274,30 +1385,10 @@ class llama_cpp_instruct_adv:
                     try:
                         output = self.run_chat_completion_with_abort(messages=messages, seed=active_seed, **final_params)
                     except Exception as e:
-                        if (
-                            isinstance(e, mm.InterruptProcessingException)
-                            or type(e).__name__ == "LlamaDecodeAbort"
-                            or (LlamaDecodeAbort is not None and isinstance(e, LlamaDecodeAbort))
-                            or "llama_decode aborted" in str(e).lower()
-                        ):
-                            self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
-                            raise mm.InterruptProcessingException() from e
-                        err_str = str(e)
-                        if "context limit" in err_str.lower() or "eval_chunk_single" in err_str.lower() or "failed to find a memory slot" in err_str.lower() or "error code 1" in err_str.lower():
-                            raise RuntimeError(
-                                f"Multimodal Context Limit Exceeded ({e}).\n\n"
-                                f"Your prompt and images generated more tokens than n_ctx={LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)}.\n"
-                                f"Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
-                                f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node (e.g. from {LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)} to 16384 or 32768)."
-                            ) from e
-                        if "llama_decode failed" in err_str.lower() or "invalid input batch" in err_str.lower() or "invalid negative token id" in err_str.lower():
-                            raise RuntimeError(
-                                f"Llama Decode Error ({e}).\n\n"
-                                "If speculative decoding is enabled, note that text-only draft sidecars (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) cannot process multimodal inputs, whereas MTP and N-gram are supported in llama-cpp-python 0.4.3+."
-                            ) from e
-                        raise e
+                        self._handle_completion_error(e)
+                    _accumulate_usage(output)
                     content = output['choices'][0]['message'].get('content', '') or ''
-                    out1 = content.removeprefix(": ").lstrip()
+                    out1 = strip_think_block(content.removeprefix(": ").lstrip())
                     out2 = [out1]
             else:
                 user_content.append({"type": "text", "text": prompt_text})
@@ -1305,30 +1396,10 @@ class llama_cpp_instruct_adv:
                 try:
                     output = self.run_chat_completion_with_abort(messages=messages, seed=active_seed, **final_params)
                 except Exception as e:
-                    if (
-                        isinstance(e, mm.InterruptProcessingException)
-                        or type(e).__name__ == "LlamaDecodeAbort"
-                        or (LlamaDecodeAbort is not None and isinstance(e, LlamaDecodeAbort))
-                        or "llama_decode aborted" in str(e).lower()
-                    ):
-                        self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
-                        raise mm.InterruptProcessingException() from e
-                    err_str = str(e)
-                    if "context limit" in err_str.lower() or "eval_chunk_single" in err_str.lower() or "failed to find a memory slot" in err_str.lower() or "error code 1" in err_str.lower():
-                        raise RuntimeError(
-                            f"Multimodal Context Limit Exceeded ({e}).\n\n"
-                            f"Your prompt and images generated more tokens than n_ctx={LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)}.\n"
-                            f"Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
-                            f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node (e.g. from {LLAMA_CPP_STORAGE.current_config.get('n_ctx', 8192)} to 16384 or 32768)."
-                        ) from e
-                    if "llama_decode failed" in err_str.lower() or "invalid input batch" in err_str.lower() or "invalid negative token id" in err_str.lower():
-                        raise RuntimeError(
-                            f"Llama Decode Error ({e}).\n\n"
-                            "If speculative decoding is enabled, note that text-only draft sidecars (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) cannot process multimodal inputs, whereas MTP and N-gram are supported in llama-cpp-python 0.4.3+."
-                        ) from e
-                    raise e
+                    self._handle_completion_error(e)
+                _accumulate_usage(output)
                 content = output['choices'][0]['message'].get('content', '') or ''
-                out1 = content.removeprefix(": ").lstrip()
+                out1 = strip_think_block(content.removeprefix(": ").lstrip())
                 out2 = [out1]
         finally:
             if bypass_spec and spec_engine is not None:
@@ -1336,23 +1407,11 @@ class llama_cpp_instruct_adv:
                     spec_engine.clear()
                 except Exception as e:
                     print(f"[llama-cpp_vlm] Warning clearing spec_engine: {e}")
-                LLAMA_CPP_STORAGE.llm.speculative = spec_engine
+                if LLAMA_CPP_STORAGE.llm is not None:
+                    LLAMA_CPP_STORAGE.llm.speculative = spec_engine
 
         # Calculate elapsed time and token statistics
         elapsed_seconds = time.monotonic() - start_time
-        
-        # Extract token usage from last response (stored in output variable)
-        input_tokens = 0
-        output_tokens = 0
-        total_tokens = 0
-        try:
-            if 'output' in locals() and isinstance(output, dict):
-                usage = output.get('usage', {})
-                input_tokens = usage.get('prompt_tokens', 0)
-                output_tokens = usage.get('completion_tokens', 0)
-                total_tokens = usage.get('total_tokens', 0)
-        except Exception as e:
-            print(f"[llama-cpp_vlm] Warning extracting token usage: {e}")
         
         # Calculate tokens per second
         tps = output_tokens / elapsed_seconds if elapsed_seconds > 0 and output_tokens > 0 else 0
@@ -1365,8 +1424,6 @@ class llama_cpp_instruct_adv:
             "elapsed_seconds": elapsed_seconds,
             "tokens_per_second": tps
         })
-
-        out1 = strip_think_block(out1)
             
         if save_states:
             print(f"[llama-cpp_vlm] Saving state id={uid}...")
@@ -1380,27 +1437,35 @@ class llama_cpp_instruct_adv:
         if force_offload:
             LLAMA_CPP_STORAGE.clean()
         else:
-            if LLAMA_CPP_STORAGE.current_config and LLAMA_CPP_STORAGE.current_config.get("chat_handler") in [
+            if active_chat_handler in (
                 "Qwen3.5", "Qwen3.5-Thinking",
                 "Qwen3.6", "Qwen3.6-Thinking",
                 "Qwen3.8", "Qwen3.8-Thinking"
-            ]:
-                if LLAMA_CPP_STORAGE.llm is not None:
-                    if hasattr(LLAMA_CPP_STORAGE.llm, "n_tokens"):
-                        LLAMA_CPP_STORAGE.llm.n_tokens = 0
-                    if hasattr(LLAMA_CPP_STORAGE.llm, "_ctx") and hasattr(LLAMA_CPP_STORAGE.llm._ctx, "memory_clear"):
+            ):
+                llm = LLAMA_CPP_STORAGE.llm
+                if llm is not None:
+                    if hasattr(llm, "reset"):
                         try:
-                            LLAMA_CPP_STORAGE.llm._ctx.memory_clear(True)
+                            llm.reset()
                         except Exception as e:
-                            print(f"[llama-cpp_vlm] Warning clearing memory: {e}")
-                    if getattr(LLAMA_CPP_STORAGE.llm, "is_hybrid", False) and getattr(LLAMA_CPP_STORAGE.llm, "_hybrid_cache_mgr", None) is not None:
+                            print(f"[llama-cpp_vlm] Warning resetting llm state: {e}")
+                    else:
+                        if hasattr(llm, "n_tokens"):
+                            llm.n_tokens = 0
+                        if hasattr(llm, "_ctx") and hasattr(llm._ctx, "memory_clear"):
+                            try:
+                                llm._ctx.memory_clear(True)
+                            except Exception as e:
+                                print(f"[llama-cpp_vlm] Warning clearing memory: {e}")
+                    if getattr(llm, "is_hybrid", False) and getattr(llm, "_hybrid_cache_mgr", None) is not None:
                         try:
-                            LLAMA_CPP_STORAGE.llm._hybrid_cache_mgr.clear()
+                            llm._hybrid_cache_mgr.clear()
                         except Exception as e:
                             print(f"[llama-cpp_vlm] Warning clearing hybrid cache: {e}")
             
         del messages
-        gc.collect()
+        if force_offload or has_media:
+            gc.collect()
         return (out1, out2, uid)
 
 class llama_cpp_parameters:
@@ -1544,10 +1609,10 @@ class json_to_bbox:
             bboxes = parse_json(j)
             
             if label != "":
-                try:
-                    bboxes = [item for item in bboxes if item["label"] == label]
-                except Exception:
-                    bboxes = [item for item in bboxes if item.get("text_content") == label]
+                bboxes = [
+                    item for item in bboxes
+                    if isinstance(item, dict) and (item.get("label") == label or item.get("text_content") == label)
+                ]
 
             if total_images > 0:
                 curr_idx = i if i < total_images else (total_images - 1)
@@ -1653,7 +1718,8 @@ class bbox_to_segs:
                 local_mask_np = gaussian_filter_2d(local_mask_np, sigma=feather)
                 
             cropped_mask_np = local_mask_np
-            cropped_img_padded = torch.zeros((crop_h, crop_w, 3), dtype=image.dtype, device=image.device)
+            out_channels = min(_channels, 3) if _channels >= 3 else _channels
+            cropped_img_padded = torch.zeros((crop_h, crop_w, out_channels), dtype=image.dtype, device=image.device)
             
             src_x_start = max(0, x1_exp)
             src_y_start = max(0, y1_exp)
@@ -1666,7 +1732,7 @@ class bbox_to_segs:
             dst_y_end = src_y_end - y1_exp
             
             if src_x_end > src_x_start and src_y_end > src_y_start:
-                source_crop = image_for_cropping[src_y_start:src_y_end, src_x_start:src_x_end, :]
+                source_crop = image_for_cropping[src_y_start:src_y_end, src_x_start:src_x_end, :out_channels]
                 cropped_img_padded[dst_y_start:dst_y_end, dst_x_start:dst_x_end, :] = source_crop
                 
             cropped_image_tensor = cropped_img_padded.permute(2, 0, 1).unsqueeze(0)
@@ -1704,13 +1770,11 @@ class bbox_to_mask:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, bboxes, image, dilation, feather):
-        masks = []
         _batch_size, height, width, _channels = image.shape
         mask_shape = (height, width)
         combined_full_mask = torch.zeros(mask_shape, dtype=torch.float32, device=image.device)
         
-        for i, bbox in enumerate(bboxes):
-            
+        for bbox in bboxes:
             if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
                 print(f"Warning: Skipping invalid bbox item: {bbox}")
                 continue
@@ -1728,6 +1792,11 @@ class bbox_to_mask:
             if crop_h <= 0 or crop_w <= 0:
                 continue
             
+            x1_c, y1_c = max(0, x1_exp), max(0, y1_exp)
+            x2_c, y2_c = min(width, x2_exp), min(height, y2_exp)
+            if x2_c <= x1_c or y2_c <= y1_c:
+                continue
+
             local_mask_np = np.zeros((crop_h, crop_w), dtype=np.float32)
             local_x1 = dilation
             local_y1 = dilation
@@ -1738,22 +1807,14 @@ class bbox_to_mask:
             if feather > 0:
                 local_mask_np = gaussian_filter_2d(local_mask_np, sigma=feather)
                 
-            current_full_mask_np = np.zeros(mask_shape, dtype=np.float32)
-            x1_c, y1_c = max(0, x1_exp), max(0, y1_exp)
-            x2_c, y2_c = min(width, x2_exp), min(height, y2_exp)
+            dst_x1 = x1_c - x1_exp
+            dst_y1 = y1_c - y1_exp
+            dst_x2 = dst_x1 + (x2_c - x1_c)
+            dst_y2 = dst_y1 + (y2_c - y1_c)
+            local_slice = torch.from_numpy(local_mask_np[dst_y1:dst_y2, dst_x1:dst_x2]).to(image.device)
+            combined_full_mask[y1_c:y2_c, x1_c:x2_c] = torch.maximum(combined_full_mask[y1_c:y2_c, x1_c:x2_c], local_slice)
             
-            if x2_c > x1_c and y2_c > y1_c:
-                dst_x1 = x1_c - x1_exp
-                dst_y1 = y1_c - y1_exp
-                dst_x2 = dst_x1 + (x2_c - x1_c)
-                dst_y2 = dst_y1 + (y2_c - y1_c)
-                current_full_mask_np[y1_c:y2_c, x1_c:x2_c] = local_mask_np[dst_y1:dst_y2, dst_x1:dst_x2]
-                
-            current_full_mask_tensor = torch.from_numpy(current_full_mask_np).to(image.device)
-            combined_full_mask = torch.maximum(combined_full_mask, current_full_mask_tensor)
-            
-        masks.append(combined_full_mask.unsqueeze(0))
-        return (torch.cat(masks, dim=0),)
+        return (combined_full_mask.unsqueeze(0),)
 
 class bboxes_to_bbox:
     @classmethod
@@ -1788,7 +1849,6 @@ class bboxes_to_bbox:
             return ([],)
         return (bboxes[idx],)
 
-# from: https://github.com/crystian/ComfyUI-Crystools
 # from: https://github.com/crystian/ComfyUI-Crystools
 class parse_json_node:
     @classmethod
@@ -1933,6 +1993,9 @@ class llama_cpp_token_stats:
                 "output": ("STRING", {"forceInput": True}),
                 "session_id": ("INT", {"default": -1, "min": -1, "max": 999999, "step": 1, "tooltip": "Session ID to retrieve stats for (-1 = use unique_id)"}),
             },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
         }
     
     RETURN_TYPES = ("DICT", "INT", "INT", "INT", "FLOAT", "FLOAT")
@@ -1941,10 +2004,10 @@ class llama_cpp_token_stats:
     CATEGORY = "llama-cpp-vlm"
     
     @classmethod
-    def IS_CHANGED(cls, output, session_id, unique_id, **kwargs):
+    def IS_CHANGED(cls, output="", session_id=-1, unique_id="", **kwargs):
         return float("nan")
-    def get_stats(self, output, session_id, unique_id, **kwargs):
-        sid = session_id if session_id != -1 else unique_id.rpartition('.')[-1]
+    def get_stats(self, output, session_id=-1, unique_id="", **kwargs):
+        sid = session_id if session_id != -1 else str(unique_id).rpartition('.')[-1]
         stats = LLAMA_CPP_STATS.get(sid)
         if stats is None and isinstance(sid, str) and sid.isdigit():
             stats = LLAMA_CPP_STATS.get(int(sid))

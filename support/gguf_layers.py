@@ -54,8 +54,36 @@ def read_value_of_type(f: BinaryIO, atype: int) -> Any:
         return struct.unpack(_TYPE_UNPACK_MAP[atype], f.read(_TYPE_SIZE_MAP[atype]))[0]
     if atype == 8:
         return read_string(f)
+    if atype == 9:
+        nested_type = read_u32(f)
+        nested_count = read_u64(f)
+        return [read_value_of_type(f, nested_type) for _ in range(nested_count)]
 
     raise ValueError(f"Unknown GGUF array item type {atype}")
+
+
+def _skip_value_of_type(f: BinaryIO, vtype: int) -> None:
+    if vtype in _TYPE_SIZE_MAP:
+        f.seek(_TYPE_SIZE_MAP[vtype], 1)
+        return
+    if vtype == 8:
+        length = read_u64(f)
+        f.seek(length, 1)
+        return
+    if vtype == 9:
+        atype = read_u32(f)
+        count = read_u64(f)
+        if atype in _TYPE_SIZE_MAP:
+            f.seek(_TYPE_SIZE_MAP[atype] * count, 1)
+            return
+        for _ in range(count):
+            _skip_value_of_type(f, atype)
+        return
+    raise ValueError(f"Unknown GGUF value type {vtype}")
+
+
+def _skip_value(f: BinaryIO) -> None:
+    _skip_value_of_type(f, read_u32(f))
 
 
 def get_layer_count(path: str) -> Optional[int]:
@@ -69,16 +97,12 @@ def get_layer_count(path: str) -> Optional[int]:
             _version = read_u32(f)  # noqa: F841
             _tensor_count = read_u64(f)  # noqa: F841
             kv_count = read_u64(f)
-            meta = {}
 
             for _ in range(kv_count):
                 key = read_string(f)
-                value = read_value(f)
-                meta[key] = value
-
-        for k, v in meta.items():
-            if k.lower().endswith(".block_count"):
-                return int(v)
+                if key.lower().endswith(".block_count"):
+                    return int(read_value(f))
+                _skip_value(f)
     except Exception as e:
         print(f"[llama-cpp_vlm] Warning parsing GGUF manually: {e}")
 
@@ -86,15 +110,18 @@ def get_layer_count(path: str) -> Optional[int]:
         from gguf import GGUFReader
         reader = GGUFReader(path)
 
-        layer_count = reader.get_field("llama.block_count")
-        if layer_count is None:
-            for field in reader.fields.values():
-                if field.name.endswith(".block_count"):
-                    layer_count = field.parts[field.data[0]]
+        field = reader.get_field("llama.block_count")
+        if field is None:
+            for candidate in reader.fields.values():
+                if candidate.name.lower().endswith(".block_count"):
+                    field = candidate
                     break
 
-        if layer_count:
-            return int(layer_count[0] if isinstance(layer_count, list) else layer_count)
+        if field is not None:
+            val = field.parts[field.data[0]]
+            if hasattr(val, "item"):
+                return int(val.item())
+            return int(val[0] if isinstance(val, (list, tuple)) else val)
     except Exception as e:
         print(f"[llama-cpp_vlm] Failed to get block_count: {e}")
 
