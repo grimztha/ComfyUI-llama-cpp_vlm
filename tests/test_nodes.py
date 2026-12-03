@@ -400,7 +400,8 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         req_path = os.path.join(REPO_ROOT, "requirements.txt")
         with open(req_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("0.4.8", content)
+        self.assertIn("0.4.9", content)
+        self.assertNotIn("0.4.8", content)
         self.assertNotIn("0.4.7", content)
         self.assertNotIn("0.4.6", content)
         self.assertNotIn("0.4.1", content)
@@ -1103,6 +1104,213 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         params_node = nodes.llama_cpp_parameters()
         res = params_node.process(repeat_penalty=0.0)[0]
         self.assertEqual(res["repeat_penalty"], 1.0)
+
+    def test_inkling2_chat_handlers_registered(self):
+        self.assertIn("Inkling2", nodes.chat_handlers)
+        self.assertIn("Inkling2-Thinking", nodes.chat_handlers)
+
+    def test_inkling2_chat_template_rendering(self):
+        import json
+        import jinja2
+        from support.inkling2_chat_handler import (
+            INKLING2_CHAT_TEMPLATE,
+            INKLING2_EOS_TOKEN,
+            INKLING2_IMAGE_TAG,
+            Inkling2ChatHandler,
+        )
+        self.assertIn(INKLING2_IMAGE_TAG, Inkling2ChatHandler.KNOWN_MEDIA_TAGS)
+        self.assertEqual(Inkling2ChatHandler.INKLING2_EOS_TOKEN, INKLING2_EOS_TOKEN)
+
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        env.filters["tojson"] = lambda v, **kw: json.dumps(v, sort_keys=kw.get("sort_keys", False), separators=kw.get("separators", (", ", ": ")))
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        tmpl = env.from_string(INKLING2_CHAT_TEMPLATE)
+
+        msgs = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "Describe this image."},
+            ],
+        }]
+        rendered_none = tmpl.render(messages=msgs, reasoning_effort="none")
+        self.assertIn("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>", rendered_none)
+        self.assertIn(f"<|message_user|>{INKLING2_IMAGE_TAG}<|end_message|>", rendered_none)
+        self.assertIn("<|message_user|><|content_text|>Describe this image.<|end_message|>", rendered_none)
+
+        rendered_high = tmpl.render(messages=msgs, reasoning_effort="high")
+        self.assertIn("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>", rendered_high)
+
+        tools = [{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object"}}}]
+        rendered_tools = tmpl.render(messages=msgs, tools=tools, reasoning_effort="none")
+        self.assertIn("<|message_system|>tool_declare<|content_xml|>", rendered_tools)
+        self.assertIn('"name":"get_weather"', rendered_tools)
+
+    def test_inkling2_model_loader_and_auto_speculative_routing(self):
+        import tempfile
+        from llama_cpp.llama_speculative import SpecConfig, SpeculativeType
+
+        loader = nodes.llama_cpp_model_loader()
+        captured = {}
+        def mock_init(self, model_path=None, chat_handler=None, speculative=None, **kwargs):
+            captured["chat_handler"] = chat_handler
+            captured["speculative"] = speculative
+
+        orig_init = nodes.Llama.__init__
+        orig_resolve = nodes._resolve_llm_path
+        orig_text_factory = nodes.create_inkling2_text_chat_handler
+        with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
+            fake_mmproj = tf.name
+        try:
+            nodes.Llama.__init__ = mock_init
+            nodes._resolve_llm_path = lambda llm_dir, fn: fake_mmproj if "mmproj" in fn else os.path.join(llm_dir, fn)
+
+            # 1. Inkling2 (non-thinking) + auto DFlash2 routing
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Inkling-2-Mini-AD-Q4_K.gguf",
+                mmproj="mmproj-Inkling-2-Mini-BF16.gguf",
+                chat_handler="Inkling2",
+                speculative_mode="auto",
+                draft_model="Inkling-2-Mini-DFlash2-Q8_0.gguf",
+            )
+            self.assertEqual(captured["chat_handler"].reasoning_effort, "none")
+            self.assertIsInstance(captured["speculative"], SpecConfig)
+            self.assertEqual(captured["speculative"].spec_type, SpeculativeType.DRAFT_DFLASH2)
+
+            # 2. Inkling2-Thinking + auto DSpark routing
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Inkling-2-Mini-AD-Q4_K.gguf",
+                mmproj="mmproj-Inkling-2-Mini-BF16.gguf",
+                chat_handler="Inkling2-Thinking",
+                speculative_mode="auto",
+                draft_model="dspark-Inkling-2-Mini-Q8_0.gguf",
+            )
+            self.assertEqual(captured["chat_handler"].reasoning_effort, "high")
+            self.assertEqual(captured["speculative"].spec_type, SpeculativeType.DRAFT_DSPARK)
+
+            # 3. Inkling2 text-only (mmproj="None") delegates to text chat handler factory
+            sentinel_handler = lambda **kw: {"choices": [{"message": {"content": "ok"}}]}
+            seen_think = []
+            def fake_text_factory(enable_thinking=False, **kw):
+                seen_think.append(enable_thinking)
+                return sentinel_handler
+            nodes.create_inkling2_text_chat_handler = fake_text_factory
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Inkling-2-Mini-AD-Q4_K.gguf",
+                mmproj="None",
+                chat_handler="Inkling2",
+            )
+            self.assertEqual(seen_think, [False])
+            self.assertIs(captured["chat_handler"], sentinel_handler)
+        finally:
+            nodes.Llama.__init__ = orig_init
+            nodes._resolve_llm_path = orig_resolve
+            nodes.create_inkling2_text_chat_handler = orig_text_factory
+            if os.path.exists(fake_mmproj):
+                os.unlink(fake_mmproj)
+
+    def test_inkling2_thinking_strip_and_reasoning_budget_delimiters(self):
+        self.assertEqual(
+            nodes.strip_think_block(
+                "<|message_model|><|content_thinking|>step 1<|end_message|>"
+                "<|message_model|><|content_text|>Final answer.<|end_message|><|content_model_end_sampling|>"
+            ),
+            "Final answer."
+        )
+        self.assertEqual(
+            nodes.strip_think_block("<|message_model|><|content_thinking|>cut off"),
+            ""
+        )
+
+        inst = nodes.llama_cpp_instruct_adv()
+        captured_kwargs = {}
+        class MockInklingLLM:
+            def create_chat_completion(self, messages=None, seed=None, reasoning_budget=-1, reasoning_start="<think>", reasoning_end="</think>", **kwargs):
+                captured_kwargs["reasoning_budget"] = reasoning_budget
+                captured_kwargs["reasoning_start"] = reasoning_start
+                captured_kwargs["reasoning_end"] = reasoning_end
+                return {"choices": [{"message": {"content": "Clean Inkling reply"}}]}
+
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        orig_handler = nodes.LLAMA_CPP_STORAGE.chat_handler
+        try:
+            cfg = {"chat_handler": "Inkling2-Thinking", "n_ctx": 4096}
+            nodes.LLAMA_CPP_STORAGE.llm = MockInklingLLM()
+            nodes.LLAMA_CPP_STORAGE.chat_handler = None
+            nodes.LLAMA_CPP_STORAGE.current_config = cfg
+            out1, out2, _ = inst.process(
+                llama_model=cfg,
+                preset_prompt="Empty - Nothing",
+                custom_prompt="Hello",
+                system_prompt="",
+                inference_mode="one by one",
+                max_frames=24,
+                max_size=512,
+                seed=1,
+                force_offload=False,
+                save_states=False,
+                unique_id="ink2_think_test",
+                parameters={"reasoning_budget": 128},
+            )
+            self.assertEqual(out1, "Clean Inkling reply")
+            self.assertEqual(out2, ["Clean Inkling reply"])
+            self.assertEqual(captured_kwargs["reasoning_start"], "<|content_thinking|>")
+            self.assertEqual(captured_kwargs["reasoning_end"], "<|end_message|>")
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+            nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
+
+    def test_multimodal_keeps_dflash2_when_supports_predecoded_media_true(self):
+        inst = nodes.llama_cpp_instruct_adv()
+        class DummyDFlash2Engine:
+            supports_predecoded_media = True
+            def clear(self):
+                pass
+
+        class MockLlamaWithDFlash2:
+            def __init__(self):
+                self.speculative = DummyDFlash2Engine()
+                self.observed_spec = None
+            def create_chat_completion(self, messages=None, **kwargs):
+                self.observed_spec = self.speculative
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        mock_llm = MockLlamaWithDFlash2()
+        orig_llm = nodes.LLAMA_CPP_STORAGE.llm
+        orig_handler = nodes.LLAMA_CPP_STORAGE.chat_handler
+        orig_cfg = nodes.LLAMA_CPP_STORAGE.current_config
+        try:
+            nodes.LLAMA_CPP_STORAGE.llm = mock_llm
+            class DummyHandler:
+                mmproj_path = "fake_mmproj.gguf"
+            nodes.LLAMA_CPP_STORAGE.chat_handler = DummyHandler()
+            nodes.LLAMA_CPP_STORAGE.current_config = {"n_ctx": 4096}
+            dummy_img = torch.zeros(1, 32, 32, 3)
+            out1, _, _ = inst.process(
+                llama_model={"n_ctx": 4096},
+                preset_prompt="Normal - Describe",
+                custom_prompt="Describe",
+                system_prompt="",
+                inference_mode="images",
+                max_frames=1,
+                max_size=64,
+                seed=42,
+                force_offload=False,
+                save_states=False,
+                unique_id="df2_mm_test",
+                image_0=dummy_img,
+            )
+            self.assertEqual(out1, "ok")
+            self.assertIsNotNone(mock_llm.observed_spec)
+        finally:
+            nodes.LLAMA_CPP_STORAGE.llm = orig_llm
+            nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
+            nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
 
 if __name__ == '__main__':
     unittest.main()

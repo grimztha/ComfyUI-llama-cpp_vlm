@@ -16,10 +16,12 @@ try:
     from .support.cqdm import cqdm
     from .support.gguf_layers import get_layer_count
     from .support import prompt_enhancer_preset as preset_mod
+    from .support.inkling2_chat_handler import Inkling2ChatHandler, create_inkling2_text_chat_handler
 except ImportError:
     from support.cqdm import cqdm
     from support.gguf_layers import get_layer_count
     from support import prompt_enhancer_preset as preset_mod
+    from support.inkling2_chat_handler import Inkling2ChatHandler, create_inkling2_text_chat_handler
 
 import folder_paths
 import comfy.model_management as mm
@@ -70,6 +72,8 @@ THINK_BLOCK_PATTERN = re.compile(r'<think>.*?</think>', re.DOTALL)
 THINK_BLOCK_UNCLOSED_PATTERN = re.compile(r'<think>.*$', re.DOTALL)
 GEMMA4_THINK_BLOCK_PATTERN = re.compile(r'<\|channel>thought\b.*?<channel\|>', re.DOTALL)
 GEMMA4_THINK_UNCLOSED_PATTERN = re.compile(r'<\|channel>thought\b.*$', re.DOTALL)
+INKLING2_THINK_BLOCK_PATTERN = re.compile(r'<\|content_thinking\|>.*?<\|end_message\|>', re.DOTALL)
+INKLING2_THINK_UNCLOSED_PATTERN = re.compile(r'<\|content_thinking\|>.*$', re.DOTALL)
 JSON_CODEBLOCK_PATTERN = re.compile(r'^```(?:json)?\s*|\s*```$', re.IGNORECASE | re.MULTILINE)
 
 
@@ -258,6 +262,9 @@ try:
 except Exception:
     ObsidianChatHandler = None
 
+if _MTMD or Inkling2ChatHandler is not None:
+    chat_handlers += ["Inkling2", "Inkling2-Thinking"]
+
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:
         return False
@@ -361,6 +368,8 @@ class LLAMA_CPP_STORAGE:
                     return GenericMTMDChatHandler
                 case "Obsidian":
                     return ObsidianChatHandler
+                case "Inkling2"|"Inkling2-Thinking":
+                    return Inkling2ChatHandler
                 case "None":
                     return None
                 case _:
@@ -421,7 +430,7 @@ class LLAMA_CPP_STORAGE:
                     kwargs["chat_format"] = None
                 if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"] and "force_reasoning" in handler_params:
                     kwargs["force_reasoning"] = think_mode
-                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Gemma4"]) and "enable_thinking" in handler_params:
+                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Gemma4", "Inkling2"]) and "enable_thinking" in handler_params:
                     kwargs["enable_thinking"] = think_mode
 
                 if _MTMD or "image_max_tokens" in handler_params:
@@ -453,16 +462,21 @@ class LLAMA_CPP_STORAGE:
                 if vram_limit != -1 and gguf_layer_size > 0:
                     n_gpu_layers = max(1, int(vram_limit / gguf_layer_size))
                 if handler is not None:
-                    is_mtmd_handler = _MTMD and isinstance(handler, type) and issubclass(handler, MTMDChatHandler)
-                    if is_mtmd_handler:
-                        print(f"[llama-cpp_vlm] Note: mmproj is 'None'; skipping MTMD chat_handler '{chat_handler}' and using the model's built-in chat template.")
-                        cls.chat_handler = None
+                    if chat_handler in ("Inkling2", "Inkling2-Thinking"):
+                        cls.chat_handler = create_inkling2_text_chat_handler(enable_thinking=("Thinking" in chat_handler))
+                        if cls.chat_handler is None:
+                            print(f"[llama-cpp_vlm] Note: mmproj is 'None'; skipping MTMD chat_handler '{chat_handler}' and using the model's built-in chat template.")
                     else:
-                        try:
-                            cls.chat_handler = handler(verbose=False)
-                        except (ValueError, TypeError) as e:
-                            print(f"[llama-cpp_vlm] Note: chat_handler '{chat_handler}' requires mmproj ({e}); falling back to the model's built-in chat template.")
+                        is_mtmd_handler = _MTMD and isinstance(handler, type) and issubclass(handler, MTMDChatHandler)
+                        if is_mtmd_handler:
+                            print(f"[llama-cpp_vlm] Note: mmproj is 'None'; skipping MTMD chat_handler '{chat_handler}' and using the model's built-in chat template.")
                             cls.chat_handler = None
+                        else:
+                            try:
+                                cls.chat_handler = handler(verbose=False)
+                            except (ValueError, TypeError) as e:
+                                print(f"[llama-cpp_vlm] Note: chat_handler '{chat_handler}' requires mmproj ({e}); falling back to the model's built-in chat template.")
+                                cls.chat_handler = None
                 else:
                     cls.chat_handler = None
             
@@ -533,12 +547,14 @@ class LLAMA_CPP_STORAGE:
                             dm_lower = draft_model.lower()
                             if "dspark" in dm_lower:
                                 resolved_type = getattr(SpeculativeType, "DRAFT_DSPARK", SpeculativeType.DRAFT_DFLASH)
+                            elif "dflash2" in dm_lower:
+                                resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH2", getattr(SpeculativeType, "DRAFT_DFLASH", None))
                             elif "mtp" in dm_lower:
                                 resolved_type = getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.DRAFT_DFLASH)
                             elif "eagle" in dm_lower:
                                 resolved_type = getattr(SpeculativeType, "DRAFT_EAGLE3", SpeculativeType.DRAFT_DFLASH)
                             elif "lilicorr" in dm_lower or "nemotron" in dm_lower:
-                                resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", SpeculativeType.DRAFT_DFLASH)
+                                resolved_type = getattr(SpeculativeType, "DRAFT_LILICORR", getattr(SpeculativeType, "DRAFT_DFLASH", None))
                             else:
                                 resolved_type = getattr(SpeculativeType, "DRAFT_DFLASH", getattr(SpeculativeType, "DRAFT_MTP", SpeculativeType.NGRAM_MAP_K))
                         elif enable_mtp:
@@ -562,13 +578,6 @@ class LLAMA_CPP_STORAGE:
                             llama_kwargs["speculative"] = SpecConfig(**spec_kwargs)
                             print(f"[llama-cpp_vlm] Speculative Decoding enabled using SpecConfig ({resolved_type.name})"
                                   f"{f' with draft model: {draft_model}' if draft_model_path else ''}.")
-                            if (mmproj and mmproj != "None") and draft_model_path:
-                                if resolved_type == getattr(SpeculativeType, "DRAFT_MTP", None):
-                                    print(f"[llama-cpp_vlm] Note: MTP draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
-                                          "llama-cpp-python 0.4.3+ supports MTMD multimodal image chat with MTP speculative decoding.")
-                                else:
-                                    print(f"[llama-cpp_vlm] Note: Draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
-                                          "Draft sidecars without media support (e.g. DFlash, DFlash2, LiliCorr, DSpark, Eagle3) accelerate text generation and are automatically bypassed when processing multimodal inputs.")
                         else:
                             from llama_cpp.llama_speculative import LlamaNGramMapDecoding
                             llama_kwargs["draft_model"] = LlamaNGramMapDecoding(spec_type=resolved_type)
@@ -583,6 +592,15 @@ class LLAMA_CPP_STORAGE:
                         print(f"[llama-cpp_vlm] Warning: Speculative decoding failed to initialize: {e} / {e2}")
 
             cls.llm = Llama(**llama_kwargs)
+            if (mmproj and mmproj != "None") and draft_model_path:
+                spec_engine = getattr(cls.llm, "speculative", None)
+                if spec_engine is not None:
+                    if getattr(spec_engine, "supports_predecoded_media", False):
+                        print(f"[llama-cpp_vlm] Note: Draft model '{draft_model}' is active alongside multimodal clip '{mmproj}' "
+                              "and supports MTMD multimodal speculative decoding.")
+                    else:
+                        print(f"[llama-cpp_vlm] Note: Draft model '{draft_model}' is active alongside multimodal clip '{mmproj}'. "
+                              "This draft sidecar does not support predecoded media and is automatically bypassed when processing multimodal inputs.")
             cls.current_config = config.copy()
         except Exception:
             cls.clean()
@@ -784,7 +802,7 @@ def draw_bbox(image, json, mode):
     return torch.from_numpy(np.array(img).astype(np.float32) / 255.0).unsqueeze(0)
 
 def strip_think_block(text: str) -> str:
-    """Sanitize output text by stripping reasoning <think>...</think> and Gemma 4 <|channel>thought...<channel|> blocks."""
+    """Sanitize output text by stripping reasoning blocks (<think>, Gemma 4 <|channel>thought, Inkling 2 <|content_thinking|>)."""
     if not text:
         return ""
     cleaned = THINK_BLOCK_PATTERN.sub('', text)
@@ -795,6 +813,10 @@ def strip_think_block(text: str) -> str:
     cleaned = GEMMA4_THINK_UNCLOSED_PATTERN.sub('', cleaned)
     if "<channel|>" in cleaned:
         cleaned = cleaned.rsplit("<channel|>", 1)[-1]
+    cleaned = INKLING2_THINK_BLOCK_PATTERN.sub('', cleaned)
+    cleaned = INKLING2_THINK_UNCLOSED_PATTERN.sub('', cleaned)
+    for tok in ("<|message_model|>", "<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>"):
+        cleaned = cleaned.replace(tok, "")
     return cleaned.strip()
 
 def _flatten_image_tensors(val) -> list:
@@ -898,7 +920,7 @@ class llama_cpp_model_loader:
                 }),
                 "draft_model": (draft_model_list, {
                     "default": "None",
-                    "tooltip": "Optional draft / sidecar model for DFlash / DFlash2 / LiliCorr / DSpark / MTP / Eagle3 speculative decoding (llama.cpp 0.3.49+ / 0.4.1+ / 0.4.5+ / 0.4.6+ / 0.4.7+ / 0.4.8+).\nNote: In llama-cpp-python 0.4.3+, MTP supports multimodal image chat (0.4.7+ adds NextN device hidden-state transfer and Gemma4 assistant multimodal prefill). In 0.4.6+, DFlash / DFlash2 / DSpark benefit from native device feature transfers, and 0.4.8+ adds explicit DRAFT_DFLASH2 / DRAFT_LILICORR type validation. Other draft sidecars (DFlash/DFlash2/LiliCorr/DSpark/Eagle3) accelerate text generation and are automatically bypassed when processing multimodal inputs."
+                    "tooltip": "Optional draft / sidecar model for DFlash / DFlash2 / LiliCorr / DSpark / MTP / Eagle3 speculative decoding (llama-cpp-python 0.4.9+).\nNote: In llama-cpp-python 0.4.3+, MTP supports multimodal image chat (0.4.7+ adds NextN device hidden-state transfer and Gemma4 assistant multimodal prefill). In 0.4.9+, DFlash / DFlash2 / DSpark / LiliCorr also support MTMD multimodal image chat (including Inkling 2 Mini with DFlash2 / DSpark). Engines without media support (supports_predecoded_media=False) are automatically bypassed on multimodal inputs."
                 }),
             }
         }
@@ -1157,7 +1179,7 @@ class llama_cpp_instruct_adv:
         ):
             raise RuntimeError(
                 f"Llama Decode Error ({e}).\n\n"
-                "If speculative decoding is enabled, note that text-only draft sidecars (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) cannot process multimodal inputs, whereas MTP and N-gram are supported in llama-cpp-python 0.4.3+."
+                "If speculative decoding is enabled, verify that the draft model matches the target model and that your llama-cpp-python version (0.4.9+ recommended for DFlash2/DSpark multimodal) supports the active modality."
             ) from e
         raise e
     
@@ -1241,6 +1263,11 @@ class llama_cpp_instruct_adv:
                     final_params["reasoning_start"] = "<|channel>thought\n"
                 if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
                     final_params["reasoning_end"] = "<channel|>"
+            elif active_chat_handler == "Inkling2-Thinking":
+                if "reasoning_start" in completion_params and "reasoning_start" not in final_params:
+                    final_params["reasoning_start"] = "<|content_thinking|>"
+                if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
+                    final_params["reasoning_end"] = "<|end_message|>"
             elif active_chat_handler in (
                 "Qwen3.5-Thinking", "Qwen3.6-Thinking", "Qwen3.8-Thinking",
                 "Qwen3-VL-Thinking", "MiniCPM-v4.5-Thinking", "MiniCPM-v4.6-Thinking",
@@ -1262,11 +1289,10 @@ class llama_cpp_instruct_adv:
             for msg in messages
         )
 
-        # Speculative Decoding: In llama-cpp-python 0.4.0+, N-gram speculation (NGRAM_MAP_K/K4V)
-        # declares supports_predecoded_media=True and can safely accelerate multimodal generation.
-        # In llama-cpp-python 0.4.3+, MTP (LlamaMTPDecoding) also supports MTMD image speculation (supports_predecoded_media=True).
-        # Draft sidecars without media support (DFlash / DFlash2 / LiliCorr / DSpark / Eagle3) remain text-only (supports_predecoded_media=False)
-        # and must be bypassed whenever MTMD prefill or multimodal media is active to avoid NotImplementedError / KV mismatch.
+        # Speculative Decoding: Engines with supports_predecoded_media=True (NGRAM in 0.4.0+,
+        # MTP in 0.4.3+, and DFlash-family / DFlash2 / DSpark / LiliCorr in 0.4.9+) can consume
+        # MTMD predecoded media batches. Engines with supports_predecoded_media=False remain
+        # text-only and are bypassed whenever MTMD prefill or multimodal media is active.
         spec_engine = getattr(LLAMA_CPP_STORAGE.llm, "speculative", None)
         is_mtmd_active = _MTMD and isinstance(LLAMA_CPP_STORAGE.chat_handler, MTMDChatHandler)
         bypass_spec = (has_media or is_mtmd_active) and spec_engine is not None and not getattr(spec_engine, "supports_predecoded_media", False)
