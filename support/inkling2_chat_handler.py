@@ -6,6 +6,7 @@ tokens while allowing clean toggling of ``reasoning_effort`` between ``"none"``
 (default ``Inkling2``) and ``"high"`` (``Inkling2-Thinking``).
 """
 
+import re
 from typing import Any, Dict, List, Optional, Union
 
 try:
@@ -24,6 +25,67 @@ INKLING2_END_MESSAGE_TOKEN = "<|end_message|>"
 INKLING2_IMAGE_TAG = "<|content_image|><|unused_200054|>"
 INKLING2_THINKING_START_TOKEN = "<|content_thinking|>"
 INKLING2_TEXT_START_TOKEN = "<|content_text|>"
+
+INKLING2_THINK_BLOCK_PATTERN = re.compile(r"<\|content_thinking\|>.*?<\|end_message\|>", re.DOTALL)
+INKLING2_THINK_UNCLOSED_PATTERN = re.compile(r"<\|content_thinking\|>.*$", re.DOTALL)
+INKLING2_OUTPUT_TOKENS_TO_STRIP = (
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+)
+
+
+def is_non_thinking_effort(effort: Any) -> bool:
+    """True when ``effort`` selects thinking disabled (``"none"`` / ``0`` / ``0.0``)."""
+    if effort is None:
+        return False
+    if isinstance(effort, str):
+        return effort.strip().lower() in ("none", "0", "0.0")
+    try:
+        return float(effort) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def redact_inkling2_thinking_output(text: Any) -> Any:
+    """Strip the Inkling 2 thinking block and residual special tokens from output text.
+
+    In the non-thinking flavour the model may still emit a
+    ``<|content_thinking|>`` segment inline in the output, so the raw text is cleaned
+    back to plain answer text. The input is returned unchanged if it is not a string.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = INKLING2_THINK_BLOCK_PATTERN.sub("", text)
+    cleaned = INKLING2_THINK_UNCLOSED_PATTERN.sub("", cleaned)
+    for tok in INKLING2_OUTPUT_TOKENS_TO_STRIP:
+        cleaned = cleaned.replace(tok, "")
+    return cleaned.strip()
+
+
+def redact_response_thinking(response: Any) -> Any:
+    """Redact thinking content in place from a non-thinking chat completion response.
+
+    Only dict-shaped, non-streamed responses are processed; anything else is returned
+    unchanged. ``reasoning_content`` is cleared so no hidden reasoning leaks through.
+    """
+    try:
+        if not isinstance(response, dict):
+            return response
+        for choice in response.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                continue
+            if isinstance(message.get("content"), str):
+                message["content"] = redact_inkling2_thinking_output(message["content"])
+            if "reasoning_content" in message:
+                message["reasoning_content"] = None
+    except Exception:
+        pass
+    return response
 
 # Aligned with thinkingmachines/Inkling-2-Mini chat_template.jinja (with HF
 # training-only {% generation %} blocks omitted so it compiles on all Jinja2
@@ -176,7 +238,10 @@ def _merge_stop_tokens(stop: Optional[Union[str, List[str]]], token: str) -> Lis
 
 
 class Inkling2ChatHandler(_BaseMTMDHandler):
-    """MTMD chat handler for Inkling 2 Mini with explicit template and effort control."""
+    """MTMD chat handler for Inkling 2 Mini with explicit template and effort control.
+
+    In the non-thinking flavour, thinking output is redacted from the response content.
+    """
 
     INKLING2_EOS_TOKEN = INKLING2_EOS_TOKEN
     INKLING2_END_MESSAGE_TOKEN = INKLING2_END_MESSAGE_TOKEN
@@ -244,7 +309,11 @@ class Inkling2ChatHandler(_BaseMTMDHandler):
         if isinstance(extra_args, dict):
             extra_args.setdefault("reasoning_effort", self.reasoning_effort)
         kwargs["stop"] = _merge_stop_tokens(kwargs.get("stop"), self.INKLING2_EOS_TOKEN)
-        return super().__call__(**kwargs)
+        response = super().__call__(**kwargs)
+        # Non-thinking flavour: redact any thinking the model still emits inline.
+        if is_non_thinking_effort(self.reasoning_effort):
+            response = redact_response_thinking(response)
+        return response
 
 
 def create_inkling2_text_chat_handler(
@@ -257,6 +326,10 @@ def create_inkling2_text_chat_handler(
     template without passing ``reasoning_effort``, which causes Inkling 2 Mini to
     default to ``0.9`` (thinking enabled). This handler renders the model's template
     (falling back to ``INKLING2_CHAT_TEMPLATE``) with ``reasoning_effort`` explicitly set.
+
+    Since this handler exists to get plain text output from a system prompt plus user
+    input (not a chatbot conversation), a non-thinking flavour (``enable_thinking=False``)
+    also redacts any thinking the model still emits inline from the response content.
     """
     try:
         from llama_cpp import llama_chat_format as lcf
@@ -303,6 +376,10 @@ def create_inkling2_text_chat_handler(
             inner_handler = lcf.chat_formatter_to_chat_completion_handler(_formatter_with_effort)
             cached[cache_key] = inner_handler
 
-        return inner_handler(llama=llama, messages=messages, **kwargs)
+        response = inner_handler(llama=llama, messages=messages, **kwargs)
+        # Non-thinking flavour: redact any thinking the model still emits inline.
+        if is_non_thinking_effort(effort):
+            response = redact_response_thinking(response)
+        return response
 
     return _inkling2_text_chat_handler

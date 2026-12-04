@@ -1265,6 +1265,120 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
             nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
             nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
 
+    def test_inkling2_non_thinking_redacts_thinking_in_output(self):
+        from support.inkling2_chat_handler import (
+            Inkling2ChatHandler,
+            create_inkling2_text_chat_handler,
+            is_non_thinking_effort,
+            redact_inkling2_thinking_output,
+            redact_response_thinking,
+        )
+
+        # Effort detection
+        self.assertTrue(is_non_thinking_effort("none"))
+        self.assertTrue(is_non_thinking_effort("0"))
+        self.assertTrue(is_non_thinking_effort(0.0))
+        self.assertFalse(is_non_thinking_effort("high"))
+        self.assertFalse(is_non_thinking_effort(0.9))
+        self.assertFalse(is_non_thinking_effort(None))
+
+        # Output-text redaction
+        self.assertEqual(
+            redact_inkling2_thinking_output(
+                "<|message_model|><|content_thinking|>step 1<|end_message|>"
+                "<|message_model|><|content_text|>Final answer.<|end_message|><|content_model_end_sampling|>"
+            ),
+            "Final answer."
+        )
+        self.assertEqual(
+            redact_inkling2_thinking_output("<|message_model|><|content_thinking|>cut off"),
+            ""
+        )
+        self.assertEqual(redact_inkling2_thinking_output("plain answer"), "plain answer")
+        self.assertIsNone(redact_inkling2_thinking_output(None))
+
+        # Response-level redaction (dict-shaped, non-streamed)
+        response = {
+            "choices": [
+                {"message": {
+                    "content": "<|content_thinking|>x<|end_message|><|content_text|>Clean.<|end_message|>",
+                    "reasoning_content": "x",
+                }}
+            ]
+        }
+        redact_response_thinking(response)
+        self.assertEqual(response["choices"][0]["message"]["content"], "Clean.")
+        self.assertIsNone(response["choices"][0]["message"]["reasoning_content"])
+
+        # Non-thinking MTMD handler redacts; thinking handler passes content through.
+        # Patch the real base class __call__ (not the class object) so the inherited
+        # super().__call__ resolves to the fake.
+        import support.inkling2_chat_handler as hmod
+
+        orig_base_call = hmod._BaseMTMDHandler.__call__
+
+        def fake_base_call(self, **kwargs):
+            return {"choices": [{"message": {"content": "<|content_thinking|>hidden<|end_message|><|content_text|>Answer.<|end_message|>"}}]}
+
+        hmod._BaseMTMDHandler.__call__ = fake_base_call
+        try:
+            handler = Inkling2ChatHandler(enable_thinking=False)
+            redacted = handler(messages=[])
+            self.assertEqual(redacted["choices"][0]["message"]["content"], "Answer.")
+
+            handler_thinking = Inkling2ChatHandler(enable_thinking=True)
+            kept = handler_thinking(messages=[])
+            self.assertEqual(kept["choices"][0]["message"]["content"],
+                             "<|content_thinking|>hidden<|end_message|><|content_text|>Answer.<|end_message|>")
+        finally:
+            hmod._BaseMTMDHandler.__call__ = orig_base_call
+
+        # Text-only handler: non-thinking flavour redacts, thinking flavour does not.
+        # The test suite runs against a stubbed llama_cpp, so patch the stub module
+        # with a fake formatter + inner-handler factory.
+        import llama_cpp.llama_chat_format as lcf_mod
+
+        class FakeFormatter(object):
+            def __init__(self, **kwargs): pass
+
+        def fake_factory(formatter):
+            def fake_inner(*, llama, messages, **kwargs):
+                return {"choices": [{"message": {
+                    "content": "<|content_thinking|>raw<|end_message|><|content_text|>Text answer.<|end_message|>",
+                }}]}
+            return fake_inner
+
+        saved = {}
+        for attr in ("Jinja2ChatFormatter", "chat_formatter_to_chat_completion_handler"):
+            saved[attr] = getattr(lcf_mod, attr, None)
+        lcf_mod.Jinja2ChatFormatter = FakeFormatter
+        lcf_mod.chat_formatter_to_chat_completion_handler = fake_factory
+        try:
+            class FakeLlama(object):
+                metadata = {}
+                _model = None
+                def token_eos(self): return -1
+                def token_bos(self): return -1
+
+            non_thinking_handler = create_inkling2_text_chat_handler(enable_thinking=False)
+            self.assertIsNotNone(non_thinking_handler)
+            res = non_thinking_handler(llama=FakeLlama(), messages=[])
+            self.assertEqual(res["choices"][0]["message"]["content"], "Text answer.")
+
+            thinking_handler = create_inkling2_text_chat_handler(enable_thinking=True)
+            res2 = thinking_handler(llama=FakeLlama(), messages=[])
+            self.assertEqual(res2["choices"][0]["message"]["content"],
+                             "<|content_thinking|>raw<|end_message|><|content_text|>Text answer.<|end_message|>")
+        finally:
+            for attr, val in saved.items():
+                if val is None:
+                    try:
+                        delattr(lcf_mod, attr)
+                    except AttributeError:
+                        pass
+                else:
+                    setattr(lcf_mod, attr, val)
+
     def test_multimodal_keeps_dflash2_when_supports_predecoded_media_true(self):
         inst = nodes.llama_cpp_instruct_adv()
         class DummyDFlash2Engine:
@@ -1311,6 +1425,121 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
             nodes.LLAMA_CPP_STORAGE.llm = orig_llm
             nodes.LLAMA_CPP_STORAGE.chat_handler = orig_handler
             nodes.LLAMA_CPP_STORAGE.current_config = orig_cfg
+
+    def test_inkling2_stop_token_merging_in_call(self):
+        from support.inkling2_chat_handler import Inkling2ChatHandler, _merge_stop_tokens
+
+        # _merge_stop_tokens: appends without duplicates across all stop shapes
+        self.assertEqual(_merge_stop_tokens(None, "STOP"), ["STOP"])
+        self.assertEqual(_merge_stop_tokens("ABC", "STOP"), ["ABC", "STOP"])
+        self.assertEqual(_merge_stop_tokens(["A", "B"], "C"), ["A", "B", "C"])
+        self.assertEqual(_merge_stop_tokens(["STOP", "A"], "STOP"), ["STOP", "A"])
+        self.assertEqual(_merge_stop_tokens("", "STOP"), ["STOP"])
+        self.assertEqual(_merge_stop_tokens([], "STOP"), ["STOP"])
+
+        # Inkling2ChatHandler.__call__ injects the EOS stop token into the request
+        import support.inkling2_chat_handler as hmod
+        orig_base_call = hmod._BaseMTMDHandler.__call__
+        captured = {}
+
+        def fake_base_call(self, **kwargs):
+            captured["stop"] = kwargs.get("stop")
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        hmod._BaseMTMDHandler.__call__ = fake_base_call
+        try:
+            handler = Inkling2ChatHandler(enable_thinking=False)
+
+            handler(messages=[])
+            self.assertEqual(captured["stop"], [Inkling2ChatHandler.INKLING2_EOS_TOKEN])
+
+            handler(messages=[], stop="CUSTOM")
+            self.assertEqual(captured["stop"], ["CUSTOM", Inkling2ChatHandler.INKLING2_EOS_TOKEN])
+
+            # Pre-existing EOS in user stops is not duplicated
+            handler(messages=[], stop=["CUSTOM", Inkling2ChatHandler.INKLING2_EOS_TOKEN])
+            self.assertEqual(captured["stop"], ["CUSTOM", Inkling2ChatHandler.INKLING2_EOS_TOKEN])
+        finally:
+            hmod._BaseMTMDHandler.__call__ = orig_base_call
+
+    def test_inkling2_chat_template_extended_rendering(self):
+        import json
+        import jinja2
+        from support.inkling2_chat_handler import INKLING2_CHAT_TEMPLATE
+
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        env.filters["tojson"] = lambda v, **kw: json.dumps(v, sort_keys=kw.get("sort_keys", False), separators=kw.get("separators", (", ", ": ")))
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        tmpl = env.from_string(INKLING2_CHAT_TEMPLATE)
+
+        # Numeric effort renders verbatim; named effort maps through the effort map
+        self.assertIn("Thinking effort level: 0.5<|end_message|>", tmpl.render(messages=[], reasoning_effort=0.5))
+        self.assertIn("Thinking effort level: 0.7<|end_message|>", tmpl.render(messages=[], reasoning_effort="medium"))
+
+        # Effort header is emitted exactly once per conversation (no trailing duplicate)
+        conv = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+        ]
+        self.assertEqual(tmpl.render(messages=conv, reasoning_effort="none").count("Thinking effort level:"), 1)
+
+        # Assistant turn: thinking block, text block, tool-call JSON, end-of-sampling token
+        assistant_msgs = [{
+            "role": "assistant",
+            "reasoning_content": "pondering",
+            "content": "The answer.",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}],
+        }]
+        out = tmpl.render(messages=assistant_msgs, reasoning_effort="none")
+        self.assertIn("<|message_model|><|content_thinking|>pondering<|end_message|>", out)
+        self.assertIn("<|message_model|><|content_text|>The answer.<|end_message|>", out)
+        self.assertIn('<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}', out)
+        self.assertTrue(out.rstrip().endswith("<|content_model_end_sampling|>"))
+
+        # Error paths: JSON-string tool args, unknown role, audio part, unknown effort, out-of-range effort
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=[{"role": "assistant", "content": "x", "tool_calls": [{"function": {"name": "f", "arguments": '{"a":1}'}}]}], reasoning_effort="none")
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=[{"role": "systemx", "content": "x"}], reasoning_effort="none")
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=[{"role": "user", "content": [{"type": "audio", "audio": "x"}]}], reasoning_effort="none")
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=[], reasoning_effort="ultra")
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=[], reasoning_effort=1.5)
+
+    def test_inkling2_object_base_fallback_and_text_factory_none(self):
+        import support.inkling2_chat_handler as hmod
+        from support.inkling2_chat_handler import Inkling2ChatHandler, create_inkling2_text_chat_handler
+
+        # Without an MTMD base class, the handler falls back to a plain attribute store
+        orig_base = hmod._BaseMTMDHandler
+        hmod._BaseMTMDHandler = object
+        try:
+            handler = Inkling2ChatHandler(mmproj_path="mm.gguf", enable_thinking=True)
+            self.assertEqual(handler.reasoning_effort, "high")
+            self.assertEqual(handler.extra_template_arguments["reasoning_effort"], "high")
+            self.assertEqual(handler.chat_format, Inkling2ChatHandler.CHAT_FORMAT)
+
+            # Explicit reasoning_effort wins over enable_thinking
+            self.assertEqual(Inkling2ChatHandler(enable_thinking=False, reasoning_effort="medium").reasoning_effort, "medium")
+            self.assertEqual(Inkling2ChatHandler(enable_thinking=True, reasoning_effort="none").reasoning_effort, "none")
+        finally:
+            hmod._BaseMTMDHandler = orig_base
+
+        # Text factory returns None when llama_chat_format lacks the formatter API
+        import llama_cpp.llama_chat_format as lcf_mod
+        attrs = ("Jinja2ChatFormatter", "chat_formatter_to_chat_completion_handler")
+        saved = {a: getattr(lcf_mod, a, None) for a in attrs}
+        for a in attrs:
+            if hasattr(lcf_mod, a):
+                delattr(lcf_mod, a)
+        try:
+            self.assertIsNone(create_inkling2_text_chat_handler(enable_thinking=False))
+        finally:
+            for a, v in saved.items():
+                if v is not None:
+                    setattr(lcf_mod, a, v)
 
 if __name__ == '__main__':
     unittest.main()
