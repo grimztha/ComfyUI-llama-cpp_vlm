@@ -35,13 +35,15 @@ from llama_cpp.llama_chat_format import (
 try:
     from llama_cpp.llama_chat_format import MTMDChatHandler
     _MTMD = True
-except Exception:
+except Exception as e:
     _MTMD = False
+    print(f"[llama-cpp_vlm] Note: MTMDChatHandler unavailable ({e}); DeepSeek-OCR chat handler disabled.")
 
 try:
     from llama_cpp._internals import LlamaDecodeAbort
-except Exception:
+except Exception as e:
     LlamaDecodeAbort = None
+    print(f"[llama-cpp_vlm] Note: LlamaDecodeAbort unavailable ({e}); native decode-abort support disabled.")
 
 def reset_llama_abort_state(llm):
     """Safely reset native llama abort flag and abort event so subsequent requests don't fail."""
@@ -54,14 +56,14 @@ def reset_llama_abort_state(llm):
         if native_abort_flag is not None:
             try:
                 native_abort_flag.value = False
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[llama-cpp_vlm] Warning resetting native abort flag: {e}")
         abort_event = getattr(target, "_abort_event", None)
         if abort_event is not None and hasattr(abort_event, "clear"):
             try:
                 abort_event.clear()
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[llama-cpp_vlm] Warning clearing abort event: {e}")
 
 
 chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha", "MiniCPM-v2.6"]
@@ -1080,7 +1082,7 @@ class llama_cpp_instruct_adv:
 
     @staticmethod
     def reset_llama_abort_state(llm):
-        """Safely reset native llama abort flag and abort event so subsequent requests don't fail."""
+        """Backward-compatible alias for the module-level reset_llama_abort_state() function."""
         reset_llama_abort_state(llm)
 
     def run_chat_completion_with_abort(self, messages, seed, **final_params):
@@ -1102,8 +1104,8 @@ class llama_cpp_instruct_adv:
                     try:
                         if LLAMA_CPP_STORAGE.llm is not None and hasattr(LLAMA_CPP_STORAGE.llm, "abort"):
                             LLAMA_CPP_STORAGE.llm.abort()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"[llama-cpp_vlm] Warning calling llm.abort() from interruption watchdog: {e}")
                     break
 
         watchdog = threading.Thread(target=_abort_watchdog, daemon=True)
