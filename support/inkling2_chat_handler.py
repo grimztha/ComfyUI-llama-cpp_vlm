@@ -87,9 +87,8 @@ def redact_response_thinking(response: Any) -> Any:
         pass
     return response
 
-# Aligned with thinkingmachines/Inkling-2-Mini chat_template.jinja (with HF
-# training-only {% generation %} blocks omitted so it compiles on all Jinja2
-# sandboxes, while preserving identical inference rendering).
+# Mirrors the official Inkling-2-Mini chat_template.jinja; HF training-only
+# generation blocks omitted so it compiles in every Jinja2 sandbox.
 INKLING2_CHAT_TEMPLATE = (
     '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}\n'
     '{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}\n'
@@ -278,8 +277,7 @@ class Inkling2ChatHandler(_BaseMTMDHandler):
             self.extra_template_arguments = extra_args
             return
 
-        # Only pass chat_format if the parent accepts it (GenericMTMDChatHandler does;
-        # plain MTMDChatHandler subclasses use CHAT_FORMAT directly).
+        # Only GenericMTMDChatHandler accepts chat_format; plain MTMD subclasses use CHAT_FORMAT.
         try:
             super().__init__(chat_format=chat_format, mmproj_path=mmproj_path, **kwargs)
         except TypeError:

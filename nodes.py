@@ -32,12 +32,26 @@ from llama_cpp.llama_chat_format import (
     NanoLlavaChatHandler, Llama3VisionAlphaChatHandler, MiniCPMv26ChatHandler
 )
 
-try:
-    from llama_cpp.llama_chat_format import MTMDChatHandler
-    _MTMD = True
-except Exception as e:
-    _MTMD = False
-    print(f"[llama-cpp_vlm] Note: MTMDChatHandler unavailable ({e}); DeepSeek-OCR chat handler disabled.")
+def _optional_chat_handler(*names):
+    """First available chat handler class among ``names`` from llama_cpp.llama_chat_format, or None.
+
+    Each lookup is independent, so one missing handler doesn't hide the rest.
+    """
+    try:
+        from llama_cpp import llama_chat_format as _fmt
+    except Exception:
+        return None
+    for name in names:
+        handler = getattr(_fmt, name, None)
+        if handler is not None:
+            return handler
+    return None
+
+
+MTMDChatHandler = _optional_chat_handler("MTMDChatHandler")
+_MTMD = MTMDChatHandler is not None
+if not _MTMD:
+    print("[llama-cpp_vlm] Note: MTMDChatHandler unavailable; DeepSeek-OCR chat handler disabled.")
 
 try:
     from llama_cpp._internals import LlamaDecodeAbort
@@ -68,7 +82,7 @@ def reset_llama_abort_state(llm):
 
 chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha", "MiniCPM-v2.6"]
 
-# Pre-compiled module-level Regular Expressions for performance optimization
+# Precompiled at import; these patterns run on every request.
 PLACEHOLDER_PATTERN = re.compile(r'(?:<|\[)(?:Picture|image|img)\s*([0-9]\d*)(?:>|\])', re.IGNORECASE)
 THINK_BLOCK_PATTERN = re.compile(r'<think>.*?</think>', re.DOTALL)
 THINK_BLOCK_UNCLOSED_PATTERN = re.compile(r'<think>.*$', re.DOTALL)
@@ -128,16 +142,17 @@ def gaussian_filter_2d(image_array: np.ndarray, sigma: float) -> np.ndarray:
         return res.astype(np.float32)
 
 def get_safe_model_path(base_dir: str, filename: str) -> str:
-    """Validate and sanitize model filenames against directory traversal attacks."""
+    """Resolve a model filename inside base_dir; rejects directory traversal."""
     if not filename or filename == "None":
         return ""
     full_path = os.path.abspath(os.path.join(base_dir, filename))
     base_dir_abs = os.path.abspath(base_dir)
     try:
-        if os.path.commonpath([base_dir_abs, full_path]) != base_dir_abs:
-            raise ValueError(f"Security Alert: Directory traversal detected in model path: '{filename}'")
-    except ValueError as e:
-        raise ValueError(f"Security Alert: Directory traversal detected in model path: '{filename}'") from e
+        inside = os.path.commonpath([base_dir_abs, full_path]) == base_dir_abs
+    except ValueError:
+        inside = False  # different drives can't share a prefix
+    if not inside:
+        raise ValueError(f"Directory traversal in model path: '{filename}'")
     return full_path
 
 
@@ -151,118 +166,83 @@ def _resolve_llm_path(llm_dir: str, filename: str) -> str:
             if resolved and os.path.isfile(resolved):
                 return os.path.abspath(resolved)
         except Exception:
-            pass
+            print(f"[llama-cpp_vlm] Note: folder_paths lookup failed for '{filename}'; using the LLM folder fallback.")
     return get_safe_model_path(llm_dir, filename)
 
 if _MTMD:
     chat_handlers.append("DeepSeek-OCR")
 
-try:
-    from llama_cpp.llama_chat_format import Gemma3ChatHandler
-    chat_handlers += ["Gemma3"]
-except Exception:
-    Gemma3ChatHandler = None
+Gemma3ChatHandler = _optional_chat_handler("Gemma3ChatHandler")
+if Gemma3ChatHandler is not None:
+    chat_handlers.append("Gemma3")
 
-try:
-    from llama_cpp.llama_chat_format import Gemma4ChatHandler
+Gemma4ChatHandler = _optional_chat_handler("Gemma4ChatHandler")
+if Gemma4ChatHandler is not None:
     chat_handlers += ["Gemma4", "Gemma4-Thinking"]
-except Exception:
-    Gemma4ChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import Qwen25VLChatHandler
+Qwen25VLChatHandler = _optional_chat_handler("Qwen25VLChatHandler")
+if Qwen25VLChatHandler is not None:
     chat_handlers += ["Qwen2.5-VL", "MinerU2.5-Pro"]
-except Exception:
-    Qwen25VLChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import Qwen3VLChatHandler
+Qwen3VLChatHandler = _optional_chat_handler("Qwen3VLChatHandler")
+if Qwen3VLChatHandler is not None:
     chat_handlers += ["Qwen3-VL", "Qwen3-VL-Thinking"]
-except Exception:
-    Qwen3VLChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import Qwen38ChatHandler
-except Exception:
-    Qwen38ChatHandler = None
-
-try:
-    from llama_cpp.llama_chat_format import Qwen35ChatHandler
-except Exception:
-    Qwen35ChatHandler = None
-
+Qwen38ChatHandler = _optional_chat_handler("Qwen38ChatHandler")
+Qwen35ChatHandler = _optional_chat_handler("Qwen35ChatHandler")
 if Qwen38ChatHandler is not None or Qwen35ChatHandler is not None:
     chat_handlers += [
         "Qwen3.5", "Qwen3.5-Thinking",
         "Qwen3.6", "Qwen3.6-Thinking",
-        "Qwen3.8", "Qwen3.8-Thinking"
+        "Qwen3.8", "Qwen3.8-Thinking",
     ]
 
-try:
-    from llama_cpp.llama_chat_format import (GLM46VChatHandler, LFM2VLChatHandler, GLM41VChatHandler)
-    chat_handlers += ["GLM-4.6V", "GLM-4.6V-Thinking", "GLM-4.1V-Thinking", "LFM2-VL"]
-except Exception:
-    GLM46VChatHandler = None
-    LFM2VLChatHandler = None
-    GLM41VChatHandler = None
+GLM46VChatHandler = _optional_chat_handler("GLM46VChatHandler")
+GLM41VChatHandler = _optional_chat_handler("GLM41VChatHandler")
+LFM2VLChatHandler = _optional_chat_handler("LFM2VLChatHandler")
+if GLM46VChatHandler is not None:
+    chat_handlers += ["GLM-4.6V", "GLM-4.6V-Thinking"]
+if GLM41VChatHandler is not None:
+    chat_handlers.append("GLM-4.1V-Thinking")
+if LFM2VLChatHandler is not None:
+    chat_handlers.append("LFM2-VL")
 
-try:
-    from llama_cpp.llama_chat_format import LFM25VLChatHandler
-    chat_handlers += ["LFM2.5-VL"]
-except Exception:
-    LFM25VLChatHandler = None
+LFM25VLChatHandler = _optional_chat_handler("LFM25VLChatHandler")
+if LFM25VLChatHandler is not None:
+    chat_handlers.append("LFM2.5-VL")
 
-try:
-    from llama_cpp.llama_chat_format import GraniteDoclingChatHandler
-    chat_handlers += ["Granite-Docling"]
-except Exception:
-    GraniteDoclingChatHandler = None
+GraniteDoclingChatHandler = _optional_chat_handler("GraniteDoclingChatHandler")
+if GraniteDoclingChatHandler is not None:
+    chat_handlers.append("Granite-Docling")
 
-try:
-    from llama_cpp.llama_chat_format import MiniCPMv45ChatHandler
+MiniCPMv45ChatHandler = _optional_chat_handler("MiniCPMv45ChatHandler")
+if MiniCPMv45ChatHandler is not None:
     chat_handlers += ["MiniCPM-v4.5", "MiniCPM-v4.5-Thinking"]
-except Exception:
-    MiniCPMv45ChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import MiniCPMV46ChatHandler as MiniCPMv46ChatHandler
+# v4.6 shipped under two class-name spellings across llama-cpp-python releases.
+MiniCPMv46ChatHandler = _optional_chat_handler("MiniCPMv46ChatHandler", "MiniCPMV46ChatHandler")
+if MiniCPMv46ChatHandler is not None:
     chat_handlers += ["MiniCPM-v4.6", "MiniCPM-v4.6-Thinking"]
-except Exception:
-    try:
-        from llama_cpp.llama_chat_format import MiniCPMv46ChatHandler
-        chat_handlers += ["MiniCPM-v4.6", "MiniCPM-v4.6-Thinking"]
-    except Exception:
-        MiniCPMv46ChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import PaddleOCRChatHandler
-    chat_handlers += ["PaddleOCR-VL-1.5"]
-except Exception:
-    PaddleOCRChatHandler = None
+PaddleOCRChatHandler = _optional_chat_handler("PaddleOCRChatHandler")
+if PaddleOCRChatHandler is not None:
+    chat_handlers.append("PaddleOCR-VL-1.5")
 
-try:
-    from llama_cpp.llama_chat_format import Qwen3ASRChatHandler
-    chat_handlers += ["Qwen3-ASR"]
-except Exception:
-    Qwen3ASRChatHandler = None
+Qwen3ASRChatHandler = _optional_chat_handler("Qwen3ASRChatHandler")
+if Qwen3ASRChatHandler is not None:
+    chat_handlers.append("Qwen3-ASR")
 
-try:
-    from llama_cpp.llama_chat_format import Step3VLChatHandler
-    chat_handlers += ["Step3-VL"]
-except Exception:
-    Step3VLChatHandler = None
+Step3VLChatHandler = _optional_chat_handler("Step3VLChatHandler")
+if Step3VLChatHandler is not None:
+    chat_handlers.append("Step3-VL")
 
-try:
-    from llama_cpp.llama_chat_format import GenericMTMDChatHandler
-    chat_handlers += ["Generic-MTMD"]
-except Exception:
-    GenericMTMDChatHandler = None
+GenericMTMDChatHandler = _optional_chat_handler("GenericMTMDChatHandler")
+if GenericMTMDChatHandler is not None:
+    chat_handlers.append("Generic-MTMD")
 
-try:
-    from llama_cpp.llama_chat_format import ObsidianChatHandler
-    chat_handlers += ["Obsidian"]
-except Exception:
-    ObsidianChatHandler = None
+ObsidianChatHandler = _optional_chat_handler("ObsidianChatHandler")
+if ObsidianChatHandler is not None:
+    chat_handlers.append("Obsidian")
 
 if _MTMD or Inkling2ChatHandler is not None:
     chat_handlers += ["Inkling2", "Inkling2-Thinking"]
@@ -390,7 +370,7 @@ class LLAMA_CPP_STORAGE:
         enable_mtp = config.get("enable_mtp", False)
         n_gpu_layers = -1
 
-        # Auto-adjust n_ubatch and n_batch for multimodal models (Qwen, Gemma, GLM, MiniCPM, LFM) to ensure image token chunks (up to 2048 tokens) fit in physical micro-batches.
+        # Image token chunks can hit 2048 tokens; grow n_ubatch/n_batch so they fit in one micro-batch.
         if (mmproj and mmproj != "None") or chat_handler != "None" or "gemma" in model.lower() or "qwen" in model.lower():
             min_ubatch = min(2048, n_ctx)
             if n_ubatch < min_ubatch:
@@ -1091,7 +1071,7 @@ class llama_cpp_instruct_adv:
             self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
             raise mm.InterruptProcessingException()
 
-        # Always clear any lingering abort flags from a previously cancelled/interrupted execution
+        # Clear abort flags left by an earlier interrupted run.
         self.reset_llama_abort_state(LLAMA_CPP_STORAGE.llm)
 
         aborted_by_watchdog = threading.Event()
@@ -1186,7 +1166,7 @@ class llama_cpp_instruct_adv:
         raise e
     
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode, max_frames, max_size, seed, force_offload, save_states, unique_id, parameters=None, video_path="", **kwargs):
-        # Support positional calling if called positionally matching INPUT_TYPES order (llama_model, video_path, preset_prompt, ...)
+        # Tolerate positional calls that match INPUT_TYPES order.
         if isinstance(preset_prompt, str) and (preset_prompt.startswith(("http://", "https://", "data:video/")) or any(preset_prompt.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv"))):
             if not video_path:
                 video_path = preset_prompt
@@ -1245,7 +1225,7 @@ class llama_cpp_instruct_adv:
         else:
             prompt_text = preset_prompts.get(preset_prompt, "").replace("#", custom_prompt.strip()).replace("@", "video" if video_input else "image")
             
-        # Collect all image inputs from image_0..image_8 (and images/video_0..video_8 if provided)
+        # Collect image and video inputs (image_0..image_8, images/video_0..video_8).
         all_images = collect_image_inputs(kwargs)
 
         placeholders = list(PLACEHOLDER_PATTERN.finditer(prompt_text))
@@ -1278,7 +1258,7 @@ class llama_cpp_instruct_adv:
                 if "reasoning_start_in_prompt" in completion_params and "reasoning_start_in_prompt" not in final_params:
                     final_params["reasoning_start_in_prompt"] = True
 
-        # Check if the dialogue involves multimodal media (images/videos)
+        # Does this request carry multimodal media?
         has_media = len(all_images) > 0 or bool(valid_video_source) or any(
             isinstance(msg.get("content"), list) and any(
                 isinstance(item, dict) and (
@@ -1291,10 +1271,8 @@ class llama_cpp_instruct_adv:
             for msg in messages
         )
 
-        # Speculative Decoding: Engines with supports_predecoded_media=True (NGRAM in 0.4.0+,
-        # MTP in 0.4.3+, and DFlash-family / DFlash2 / DSpark / LiliCorr in 0.4.9+) can consume
-        # MTMD predecoded media batches. Engines with supports_predecoded_media=False remain
-        # text-only and are bypassed whenever MTMD prefill or multimodal media is active.
+        # Speculative engines set supports_predecoded_media: NGRAM 0.4.0+, MTP 0.4.3+,
+        # DFlash-family 0.4.9+. Text-only engines are bypassed for multimodal requests.
         spec_engine = getattr(LLAMA_CPP_STORAGE.llm, "speculative", None)
         is_mtmd_active = _MTMD and isinstance(LLAMA_CPP_STORAGE.chat_handler, MTMDChatHandler)
         bypass_spec = (has_media or is_mtmd_active) and spec_engine is not None and not getattr(spec_engine, "supports_predecoded_media", False)
@@ -1453,13 +1431,9 @@ class llama_cpp_instruct_adv:
                 if LLAMA_CPP_STORAGE.llm is not None:
                     LLAMA_CPP_STORAGE.llm.speculative = spec_engine
 
-        # Calculate elapsed time and token statistics
+        # Token stats and timing.
         elapsed_seconds = time.monotonic() - start_time
-        
-        # Calculate tokens per second
         tps = output_tokens / elapsed_seconds if elapsed_seconds > 0 and output_tokens > 0 else 0
-        
-        # Store stats
         LLAMA_CPP_STATS.record(uid, {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
