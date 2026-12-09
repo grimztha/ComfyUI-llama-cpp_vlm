@@ -45,11 +45,6 @@ import folder_paths
 import comfy.model_management as mm
 
 from llama_cpp import Llama
-from llama_cpp.llama_chat_format import (
-    Llava15ChatHandler, Llava16ChatHandler, MoondreamChatHandler,
-    NanoLlavaChatHandler, Llama3VisionAlphaChatHandler, MiniCPMv26ChatHandler
-)
-
 def _optional_chat_handler(*names):
     """First available chat handler class among ``names`` from llama_cpp.llama_chat_format, or None.
 
@@ -194,13 +189,7 @@ MiniCPMv46ChatHandler = _optional_chat_handler("MiniCPMv46ChatHandler", "MiniCPM
 MiniCPMv45ChatHandler = _optional_chat_handler("MiniCPMv45ChatHandler")
 GLM46VChatHandler = _optional_chat_handler("GLM46VChatHandler")
 GLM41VChatHandler = _optional_chat_handler("GLM41VChatHandler")
-LFM25VLChatHandler = _optional_chat_handler("LFM25VLChatHandler")
-LFM2VLChatHandler = _optional_chat_handler("LFM2VLChatHandler")
-Step3VLChatHandler = _optional_chat_handler("Step3VLChatHandler")
-ObsidianChatHandler = _optional_chat_handler("ObsidianChatHandler")
-PaddleOCRChatHandler = _optional_chat_handler("PaddleOCRChatHandler")
-GraniteDoclingChatHandler = _optional_chat_handler("GraniteDoclingChatHandler")
-
+MiniCPMv26ChatHandler = _optional_chat_handler("MiniCPMv26ChatHandler")
 # Organized dropdown order: default/generic, model families (newest first), specialized OCR, legacy.
 chat_handlers = ["None"]
 if GenericMTMDChatHandler is not None:
@@ -244,29 +233,6 @@ if GLM46VChatHandler is not None:
     chat_handlers += ["GLM-4.6V", "GLM-4.6V-Thinking"]
 if GLM41VChatHandler is not None:
     chat_handlers.append("GLM-4.1V-Thinking")
-
-# LFM family
-if LFM25VLChatHandler is not None:
-    chat_handlers.append("LFM2.5-VL")
-if LFM2VLChatHandler is not None:
-    chat_handlers.append("LFM2-VL")
-
-# Other vision & specialized OCR / document handlers
-if Step3VLChatHandler is not None:
-    chat_handlers.append("Step3-VL")
-if ObsidianChatHandler is not None:
-    chat_handlers.append("Obsidian")
-if _MTMD:
-    chat_handlers.append("DeepSeek-OCR")
-if Qwen25VLChatHandler is not None:
-    chat_handlers.append("MinerU2.5-Pro")
-if PaddleOCRChatHandler is not None:
-    chat_handlers.append("PaddleOCR-VL-1.5")
-if GraniteDoclingChatHandler is not None:
-    chat_handlers.append("Granite-Docling")
-
-# Legacy vision handlers
-chat_handlers += ["LLaVA-1.6", "LLaVA-1.5", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha"]
 
 _TEXT_HANDLER_FACTORY_ATTRS = {
     "Inkling2": "create_inkling2_text_chat_handler",
@@ -338,18 +304,8 @@ class LLAMA_CPP_STORAGE:
                     return Qwen3VLChatHandler
                 case "Qwen3-ASR":
                     return Qwen3ASRChatHandler
-                case "Qwen2.5-VL"|"MinerU2.5-Pro":
+                case "Qwen2.5-VL":
                     return Qwen25VLChatHandler
-                case "LLaVA-1.5":
-                    return Llava15ChatHandler
-                case "LLaVA-1.6":
-                    return Llava16ChatHandler
-                case "Moondream2":
-                    return MoondreamChatHandler
-                case "nanoLLaVA":
-                    return NanoLlavaChatHandler
-                case "llama3-Vision-Alpha":
-                    return Llama3VisionAlphaChatHandler
                 case "MiniCPM-v2.6":
                     return MiniCPMv26ChatHandler
                 case "MiniCPM-v4.5"|"MiniCPM-v4.5-Thinking":
@@ -364,22 +320,8 @@ class LLAMA_CPP_STORAGE:
                     return GLM46VChatHandler
                 case "GLM-4.1V-Thinking":
                     return GLM41VChatHandler
-                case "LFM2-VL":
-                    return LFM2VLChatHandler
-                case "LFM2.5-VL":
-                    return LFM25VLChatHandler
-                case "Granite-Docling":
-                    return GraniteDoclingChatHandler
-                case "DeepSeek-OCR":
-                    return MTMDChatHandler
-                case "PaddleOCR-VL-1.5":
-                    return PaddleOCRChatHandler
-                case "Step3-VL":
-                    return Step3VLChatHandler
                 case "Generic-MTMD":
                     return GenericMTMDChatHandler
-                case "Obsidian":
-                    return ObsidianChatHandler
                 case "Inkling2"|"Inkling2-Thinking":
                     return Inkling2ChatHandler
                 case "None":
