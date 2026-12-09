@@ -7,18 +7,24 @@ tokens while allowing clean toggling of ``reasoning_effort`` between ``"none"``
 """
 
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Optional, Union
 
 try:
-    from llama_cpp.llama_chat_format import GenericMTMDChatHandler as _BaseMTMDHandler
-except Exception:
-    try:
-        from llama_cpp.llama_multimodal import GenericMTMDChatHandler as _BaseMTMDHandler
-    except Exception:
-        try:
-            from llama_cpp.llama_chat_format import MTMDChatHandler as _BaseMTMDHandler
-        except Exception:
-            _BaseMTMDHandler = object
+    from .chat_handler_utils import (
+        build_jinja_text_chat_handler,
+        merge_stop_tokens as _merge_stop_tokens,
+        redact_response_thinking as _redact_response_dict,
+        resolve_mtmd_base_handler,
+    )
+except ImportError:
+    from support.chat_handler_utils import (
+        build_jinja_text_chat_handler,
+        merge_stop_tokens as _merge_stop_tokens,
+        redact_response_thinking as _redact_response_dict,
+        resolve_mtmd_base_handler,
+    )
+
+_BaseMTMDHandler = resolve_mtmd_base_handler()
 
 INKLING2_EOS_TOKEN = "<|content_model_end_sampling|>"
 INKLING2_END_MESSAGE_TOKEN = "<|end_message|>"
@@ -70,22 +76,7 @@ def redact_response_thinking(response: Any) -> Any:
     Only dict-shaped, non-streamed responses are processed; anything else is returned
     unchanged. ``reasoning_content`` is cleared so no hidden reasoning leaks through.
     """
-    try:
-        if not isinstance(response, dict):
-            return response
-        for choice in response.get("choices") or []:
-            if not isinstance(choice, dict):
-                continue
-            message = choice.get("message")
-            if not isinstance(message, dict):
-                continue
-            if isinstance(message.get("content"), str):
-                message["content"] = redact_inkling2_thinking_output(message["content"])
-            if "reasoning_content" in message:
-                message["reasoning_content"] = None
-    except Exception:
-        pass
-    return response
+    return _redact_response_dict(response, redact_inkling2_thinking_output)
 
 # Mirrors the official Inkling-2-Mini chat_template.jinja; HF training-only
 # generation blocks omitted so it compiles in every Jinja2 sandbox.
@@ -223,19 +214,6 @@ INKLING2_CHAT_TEMPLATE = (
 )
 
 
-def _merge_stop_tokens(stop: Optional[Union[str, List[str]]], token: str) -> List[str]:
-    """Append ``token`` to ``stop`` sequences without duplicates."""
-    if stop is None:
-        items: List[str] = []
-    elif isinstance(stop, str):
-        items = [stop] if stop else []
-    else:
-        items = list(stop)
-    if token not in items:
-        items.append(token)
-    return items
-
-
 class Inkling2ChatHandler(_BaseMTMDHandler):
     """MTMD chat handler for Inkling 2 Mini with explicit template and effort control.
 
@@ -282,6 +260,8 @@ class Inkling2ChatHandler(_BaseMTMDHandler):
             super().__init__(chat_format=chat_format, mmproj_path=mmproj_path, **kwargs)
         except TypeError:
             super().__init__(mmproj_path=mmproj_path, **kwargs)
+        if not isinstance(getattr(self, "extra_template_arguments", None), dict):
+            self.extra_template_arguments = extra_args
 
     def _change_chat_template(self, new_template: str):
         """Compile Jinja templates with IgnoreGenerationTags and custom tojson support."""
@@ -329,55 +309,14 @@ def create_inkling2_text_chat_handler(
     input (not a chatbot conversation), a non-thinking flavour (``enable_thinking=False``)
     also redacts any thinking the model still emits inline from the response content.
     """
-    try:
-        from llama_cpp import llama_chat_format as lcf
-    except Exception:
-        return None
-
-    if not (hasattr(lcf, "Jinja2ChatFormatter") and hasattr(lcf, "chat_formatter_to_chat_completion_handler")):
-        return None
-
     effort = ("high" if enable_thinking else "none") if reasoning_effort is None else reasoning_effort
-    cached: Dict[int, Any] = {}
 
-    def _inkling2_text_chat_handler(*, llama, messages, **kwargs):
-        cache_key = id(llama)
-        inner_handler = cached.get(cache_key)
-        if inner_handler is None:
-            metadata = getattr(llama, "metadata", None) or {}
-            template = metadata.get("tokenizer.chat_template") or INKLING2_CHAT_TEMPLATE
+    def _prepare_kwargs(fmt_kwargs: dict) -> None:
+        fmt_kwargs.setdefault("reasoning_effort", effort)
 
-            eos_id = llama.token_eos() if hasattr(llama, "token_eos") else -1
-            bos_id = llama.token_bos() if hasattr(llama, "token_bos") else -1
-            eos_token = INKLING2_EOS_TOKEN
-            bos_token = ""
-            if hasattr(llama, "_model") and llama._model is not None:
-                if eos_id != -1:
-                    eos_token = llama._model.token_get_text(eos_id) or INKLING2_EOS_TOKEN
-                if bos_id != -1:
-                    bos_token = llama._model.token_get_text(bos_id) or ""
-
-            stop_token_ids = [tid for tid in (eos_id,) if tid != -1] or None
-            base_formatter = lcf.Jinja2ChatFormatter(
-                template=template,
-                eos_token=eos_token,
-                bos_token=bos_token,
-                stop_token_ids=stop_token_ids,
-            )
-
-            def _formatter_with_effort(**fmt_kwargs):
-                fmt_kwargs.setdefault("reasoning_effort", effort)
-                res = base_formatter(**fmt_kwargs)
-                res.stop = _merge_stop_tokens(res.stop, INKLING2_EOS_TOKEN)
-                return res
-
-            inner_handler = lcf.chat_formatter_to_chat_completion_handler(_formatter_with_effort)
-            cached[cache_key] = inner_handler
-
-        response = inner_handler(llama=llama, messages=messages, **kwargs)
-        # Non-thinking flavour: redact any thinking the model still emits inline.
-        if is_non_thinking_effort(effort):
-            response = redact_response_thinking(response)
-        return response
-
-    return _inkling2_text_chat_handler
+    return build_jinja_text_chat_handler(
+        fallback_template=INKLING2_CHAT_TEMPLATE,
+        default_eos_token=INKLING2_EOS_TOKEN,
+        prepare_template_kwargs=_prepare_kwargs,
+        response_redactor=redact_response_thinking if is_non_thinking_effort(effort) else None,
+    )
