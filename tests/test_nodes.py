@@ -183,6 +183,104 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         self.assertNotIn("Qwen3.8-27B", nodes.chat_handlers)
         self.assertNotIn("Qwen3.8-27B-Thinking", nodes.chat_handlers)
 
+    def test_chat_handlers_dropdown_organized(self):
+        handlers = nodes.chat_handlers
+        # No duplicates
+        self.assertEqual(len(handlers), len(set(handlers)))
+        # Default / generic first
+        self.assertEqual(handlers[0], "None")
+        self.assertEqual(handlers[1], "Generic-MTMD")
+        # Qwen family grouped together in descending version order
+        qwen_expected = [
+            "Qwen4", "Qwen4-Thinking",
+            "Qwen3.8", "Qwen3.8-Thinking",
+            "Qwen3.6", "Qwen3.6-Thinking",
+            "Qwen3.5", "Qwen3.5-Thinking",
+            "Qwen3-VL", "Qwen3-VL-Thinking",
+            "Qwen3-ASR",
+            "Qwen2.5-VL",
+        ]
+        qwen_indices = [handlers.index(name) for name in qwen_expected]
+        self.assertEqual(qwen_indices, sorted(qwen_indices))
+        self.assertEqual(handlers[qwen_indices[0]:qwen_indices[-1] + 1], qwen_expected)
+        # Legacy models placed after modern/specialized families
+        self.assertLess(handlers.index("Gemma4"), handlers.index("LLaVA-1.6"))
+        self.assertLess(handlers.index("Inkling2"), handlers.index("LLaVA-1.6"))
+        self.assertLess(handlers.index("MiniCPM-v4.6"), handlers.index("MiniCPM-v2.6"))
+        self.assertLess(handlers.index("DeepSeek-OCR"), handlers.index("LLaVA-1.5"))
+
+    def test_qwen4_support(self):
+        for model_name in ["Qwen4", "Qwen4-Thinking"]:
+            self.assertIn(model_name, nodes.chat_handlers)
+
+        import tempfile
+        loader = nodes.llama_cpp_model_loader()
+        captured_handler_kwargs = []
+        captured_llama_handlers = []
+        orig_handler_cls = nodes.Qwen4ChatHandler
+        orig_text_factory = nodes.create_qwen4_text_chat_handler
+        orig_init = nodes.Llama.__init__
+        orig_resolve = nodes._resolve_llm_path
+
+        class SpyQwen4Handler:
+            def __init__(self, chat_format=None, mmproj_path=None, enable_thinking=False, **kwargs):
+                captured_handler_kwargs.append({
+                    "chat_format": chat_format,
+                    "mmproj_path": mmproj_path,
+                    "enable_thinking": enable_thinking,
+                })
+
+        with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
+            fake_mmproj = tf.name
+        try:
+            nodes.Qwen4ChatHandler = SpyQwen4Handler
+            nodes.Llama.__init__ = lambda self, chat_handler=None, **kw: captured_llama_handlers.append(chat_handler)
+            nodes._resolve_llm_path = lambda llm_dir, fn: fake_mmproj if "mmproj" in fn else os.path.join(llm_dir, fn)
+
+            # 1. Multimodal Qwen4 (non-thinking) and Qwen4-Thinking
+            for handler_name in ("Qwen4", "Qwen4-Thinking"):
+                nodes.LLAMA_CPP_STORAGE.current_config = None
+                loader.loadmodel(
+                    model="Qwen4-35B-A3B.gguf",
+                    mmproj="mmproj-Qwen4.gguf",
+                    chat_handler=handler_name,
+                )
+            self.assertEqual(len(captured_handler_kwargs), 2)
+            self.assertIsNone(captured_handler_kwargs[0]["chat_format"])
+            self.assertIs(captured_handler_kwargs[0]["enable_thinking"], False)
+            self.assertIsNone(captured_handler_kwargs[1]["chat_format"])
+            self.assertIs(captured_handler_kwargs[1]["enable_thinking"], True)
+
+            # 2. Text-only (mmproj="None") delegates to create_qwen4_text_chat_handler
+            seen_text_think = []
+            sentinels = []
+            def fake_qwen4_text_factory(enable_thinking=False):
+                seen_text_think.append(enable_thinking)
+                fn = lambda **kw: {"choices": [{"message": {"content": "ok"}}]}
+                sentinels.append(fn)
+                return fn
+
+            nodes.create_qwen4_text_chat_handler = fake_qwen4_text_factory
+            captured_llama_handlers.clear()
+            for handler_name in ("Qwen4", "Qwen4-Thinking"):
+                nodes.LLAMA_CPP_STORAGE.current_config = None
+                loader.loadmodel(
+                    model="Qwen4-35B-A3B.gguf",
+                    mmproj="None",
+                    chat_handler=handler_name,
+                )
+            self.assertEqual(seen_text_think, [False, True])
+            self.assertIs(captured_llama_handlers[0], sentinels[0])
+            self.assertIs(captured_llama_handlers[1], sentinels[1])
+        finally:
+            nodes.Qwen4ChatHandler = orig_handler_cls
+            nodes.create_qwen4_text_chat_handler = orig_text_factory
+            nodes.Llama.__init__ = orig_init
+            nodes._resolve_llm_path = orig_resolve
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            if os.path.exists(fake_mmproj):
+                os.unlink(fake_mmproj)
+
     def test_flatten_image_tensors_and_collection(self):
         t1 = torch.zeros(2, 64, 64, 3)
         t2 = torch.zeros(1, 64, 64, 3)
@@ -231,6 +329,59 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         spec = captured_kwargs["speculative"]
         self.assertIsInstance(spec, SpecConfig)
         self.assertEqual(spec.spec_type, SpeculativeType.NGRAM_MAP_K)
+
+    def test_model_loader_model_shards_and_cpu_moe(self):
+        loader = nodes.llama_cpp_model_loader()
+        captured_kwargs = {}
+        def mock_init(self, model_path=None, chat_handler=None, n_gpu_layers=None, n_ctx=None, n_batch=None, n_ubatch=None, model_shards=None, n_cpu_moe=None, **kwargs):
+            captured_kwargs.update(kwargs)
+            if model_shards is not None:
+                captured_kwargs["model_shards"] = model_shards
+            if n_cpu_moe is not None:
+                captured_kwargs["n_cpu_moe"] = n_cpu_moe
+        orig_init = nodes.Llama.__init__
+        try:
+            nodes.Llama.__init__ = mock_init
+            loader.loadmodel(
+                model="fake_model.gguf",
+                mmproj="None",
+                chat_handler="None",
+                n_ctx=4096,
+                vram_limit=-1,
+                image_min_tokens=0,
+                image_max_tokens=0,
+                model_shards="ple-Q8_0.gguf",
+                n_cpu_moe=9
+            )
+        finally:
+            nodes.Llama.__init__ = orig_init
+
+        self.assertIn("model_shards", captured_kwargs)
+        shards = captured_kwargs["model_shards"]
+        self.assertEqual(len(shards), 1)
+        self.assertTrue(shards[0].endswith("ple-Q8_0.gguf"))
+        self.assertEqual(captured_kwargs["n_cpu_moe"], 9)
+
+        # Verify 'None' / empty shards are ignored and negative n_cpu_moe is not forwarded
+        captured_kwargs.clear()
+        nodes.LLAMA_CPP_STORAGE.current_config = None
+        try:
+            nodes.Llama.__init__ = mock_init
+            loader.loadmodel(
+                model="fake_model.gguf",
+                mmproj="None",
+                chat_handler="None",
+                n_ctx=4096,
+                vram_limit=-1,
+                image_min_tokens=0,
+                image_max_tokens=0,
+                model_shards="None, ,",
+                n_cpu_moe=-1
+            )
+        finally:
+            nodes.Llama.__init__ = orig_init
+        self.assertNotIn("model_shards", captured_kwargs)
+        self.assertNotIn("n_cpu_moe", captured_kwargs)
 
     def test_generic_mtmd_chat_handler_registered(self):
         self.assertIn("Generic-MTMD", nodes.chat_handlers)
@@ -400,11 +551,17 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         req_path = os.path.join(REPO_ROOT, "requirements.txt")
         with open(req_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("0.4.9", content)
+        self.assertIn("0.4.10", content)
+        self.assertNotIn("0.4.9", content)
         self.assertNotIn("0.4.8", content)
         self.assertNotIn("0.4.7", content)
         self.assertNotIn("0.4.6", content)
-        self.assertNotIn("0.4.1", content)
+
+        pyproject_path = os.path.join(REPO_ROOT, "pyproject.toml")
+        with open(pyproject_path, "r", encoding="utf-8") as f:
+            pyproject_content = f.read()
+        self.assertIn("0.4.10", pyproject_content)
+        self.assertNotIn("0.4.9", pyproject_content)
 
     def test_multimodal_bypasses_model_draft_speculative(self):
         inst = nodes.llama_cpp_instruct_adv()
@@ -1540,6 +1697,150 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
             for a, v in saved.items():
                 if v is not None:
                     setattr(lcf_mod, a, v)
+
+    def test_qwen4_non_thinking_redacts_thinking_in_output(self):
+        import support.qwen4_chat_handler as qmod
+        from support.qwen4_chat_handler import (
+            QWEN4_EOS_TOKEN,
+            Qwen4ChatHandler,
+            create_qwen4_text_chat_handler,
+            redact_qwen4_response_thinking,
+            redact_qwen4_thinking_output,
+        )
+
+        # Output-text redaction: closed, unclosed, prompt-opened, and EOS/pad cleanup
+        self.assertEqual(
+            redact_qwen4_thinking_output("<think>\ninternal thoughts\n</think>\n\nFinal answer.<|im_end|>"),
+            "Final answer."
+        )
+        self.assertEqual(redact_qwen4_thinking_output("<think>\ncut off"), "")
+        self.assertEqual(redact_qwen4_thinking_output("opened in prompt\n</think>\nClean reply."), "Clean reply.")
+        self.assertEqual(redact_qwen4_thinking_output("plain answer"), "plain answer")
+        self.assertIsNone(redact_qwen4_thinking_output(None))
+
+        # Response-level redaction clears reasoning_content and strips content
+        resp = {
+            "choices": [{
+                "message": {
+                    "content": "<think>secret</think>Visible.",
+                    "reasoning_content": "secret",
+                }
+            }]
+        }
+        redact_qwen4_response_thinking(resp)
+        self.assertEqual(resp["choices"][0]["message"]["content"], "Visible.")
+        self.assertIsNone(resp["choices"][0]["message"]["reasoning_content"])
+
+        # Multimodal Qwen4ChatHandler: non-thinking redacts & clears conflicting reasoning_effort; thinking keeps
+        orig_base_call = qmod._BaseMTMDHandler.__call__
+        captured_calls = []
+
+        def fake_base_call(self, **kwargs):
+            captured_calls.append({"stop": kwargs.get("stop"), "extra": dict(getattr(self, "extra_template_arguments", {}))})
+            return {"choices": [{"message": {
+                "content": "<think>plan</think>Direct answer.",
+                "reasoning_content": "plan",
+            }}]}
+
+        qmod._BaseMTMDHandler.__call__ = fake_base_call
+        try:
+            non_think = Qwen4ChatHandler(
+                enable_thinking=False,
+                extra_template_arguments={"reasoning_effort": "high"},
+            )
+            res_non_think = non_think(messages=[])
+            self.assertEqual(res_non_think["choices"][0]["message"]["content"], "Direct answer.")
+            self.assertIsNone(res_non_think["choices"][0]["message"]["reasoning_content"])
+            self.assertEqual(captured_calls[-1]["extra"], {"enable_thinking": False})
+            self.assertIn(QWEN4_EOS_TOKEN, captured_calls[-1]["stop"])
+
+            think = Qwen4ChatHandler(enable_thinking=True)
+            res_think = think(messages=[])
+            self.assertEqual(res_think["choices"][0]["message"]["content"], "<think>plan</think>Direct answer.")
+            self.assertEqual(res_think["choices"][0]["message"]["reasoning_content"], "plan")
+            self.assertEqual(captured_calls[-1]["extra"], {"enable_thinking": True})
+        finally:
+            qmod._BaseMTMDHandler.__call__ = orig_base_call
+
+        # Text-only Qwen4 handler: non-thinking injects enable_thinking=False & redacts; thinking preserves
+        import llama_cpp.llama_chat_format as lcf_mod
+        seen_fmt_kwargs = []
+
+        class FakeFormatter(object):
+            def __init__(self, **kwargs): pass
+            def __call__(self, **kw):
+                seen_fmt_kwargs.append(dict(kw))
+                return types.SimpleNamespace(prompt="p", stop=[], stopping_criteria=None, added_special=True)
+
+        def fake_factory(formatter):
+            def fake_inner(*, llama, messages, **kwargs):
+                formatter(messages=messages, reasoning_effort="high")
+                return {"choices": [{"message": {
+                    "content": "<think>hidden</think>Plain text output.",
+                    "reasoning_content": "hidden",
+                }}]}
+            return fake_inner
+
+        saved = {a: getattr(lcf_mod, a, None) for a in ("Jinja2ChatFormatter", "chat_formatter_to_chat_completion_handler")}
+        lcf_mod.Jinja2ChatFormatter = FakeFormatter
+        lcf_mod.chat_formatter_to_chat_completion_handler = fake_factory
+        try:
+            class FakeLlama(object):
+                metadata = {}
+                _model = None
+                def token_eos(self): return -1
+                def token_bos(self): return -1
+
+            txt_non_think = create_qwen4_text_chat_handler(enable_thinking=False)
+            self.assertIsNotNone(txt_non_think)
+            out_non_think = txt_non_think(llama=FakeLlama(), messages=[{"role": "user", "content": "Hi"}])
+            self.assertEqual(out_non_think["choices"][0]["message"]["content"], "Plain text output.")
+            self.assertIsNone(out_non_think["choices"][0]["message"]["reasoning_content"])
+            self.assertIs(seen_fmt_kwargs[-1]["enable_thinking"], False)
+            self.assertNotIn("reasoning_effort", seen_fmt_kwargs[-1])
+
+            txt_think = create_qwen4_text_chat_handler(enable_thinking=True)
+            out_think = txt_think(llama=FakeLlama(), messages=[{"role": "user", "content": "Hi"}])
+            self.assertEqual(out_think["choices"][0]["message"]["content"], "<think>hidden</think>Plain text output.")
+            self.assertEqual(out_think["choices"][0]["message"]["reasoning_content"], "hidden")
+            self.assertIs(seen_fmt_kwargs[-1]["enable_thinking"], True)
+        finally:
+            for a, v in saved.items():
+                if v is None:
+                    if hasattr(lcf_mod, a):
+                        delattr(lcf_mod, a)
+                else:
+                    setattr(lcf_mod, a, v)
+
+    def test_qwen4_chat_template_rendering(self):
+        import json
+        import jinja2
+        from support.qwen4_chat_handler import QWEN4_FALLBACK_CHAT_TEMPLATE
+
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        env.filters["tojson"] = lambda v, **kw: json.dumps(v, sort_keys=kw.get("sort_keys", False), separators=kw.get("separators", (", ", ": ")))
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        tmpl = env.from_string(QWEN4_FALLBACK_CHAT_TEMPLATE)
+
+        msgs = [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "Describe."},
+            ],
+        }]
+        rendered_off = tmpl.render(messages=msgs, enable_thinking=False)
+        self.assertIn("<|vision_start|><|image_pad|><|vision_end|>", rendered_off)
+        self.assertTrue(rendered_off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+
+        rendered_on = tmpl.render(messages=msgs, enable_thinking=True)
+        self.assertTrue(rendered_on.endswith("<|im_start|>assistant\n<think>\n"))
+
+        rendered_effort_off = tmpl.render(messages=msgs, reasoning_effort="off")
+        self.assertTrue(rendered_effort_off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+
+        with self.assertRaises(ValueError):
+            tmpl.render(messages=msgs, enable_thinking=False, reasoning_effort="high")
 
 if __name__ == '__main__':
     unittest.main()
