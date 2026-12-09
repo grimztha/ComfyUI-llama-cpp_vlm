@@ -16,12 +16,30 @@ try:
     from .support.cqdm import cqdm
     from .support.gguf_layers import get_layer_count
     from .support import prompt_enhancer_preset as preset_mod
-    from .support.inkling2_chat_handler import Inkling2ChatHandler, create_inkling2_text_chat_handler
+    from .support.inkling2_chat_handler import (
+        Inkling2ChatHandler,
+        create_inkling2_text_chat_handler,
+        redact_inkling2_thinking_output,
+    )
+    from .support.qwen4_chat_handler import (
+        Qwen4ChatHandler,
+        create_qwen4_text_chat_handler,
+        redact_qwen4_thinking_output,
+    )
 except ImportError:
     from support.cqdm import cqdm
     from support.gguf_layers import get_layer_count
     from support import prompt_enhancer_preset as preset_mod
-    from support.inkling2_chat_handler import Inkling2ChatHandler, create_inkling2_text_chat_handler
+    from support.inkling2_chat_handler import (
+        Inkling2ChatHandler,
+        create_inkling2_text_chat_handler,
+        redact_inkling2_thinking_output,
+    )
+    from support.qwen4_chat_handler import (
+        Qwen4ChatHandler,
+        create_qwen4_text_chat_handler,
+        redact_qwen4_thinking_output,
+    )
 
 import folder_paths
 import comfy.model_management as mm
@@ -80,16 +98,10 @@ def reset_llama_abort_state(llm):
                 print(f"[llama-cpp_vlm] Warning clearing abort event: {e}")
 
 
-chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha", "MiniCPM-v2.6"]
-
 # Precompiled at import; these patterns run on every request.
 PLACEHOLDER_PATTERN = re.compile(r'(?:<|\[)(?:Picture|image|img)\s*([0-9]\d*)(?:>|\])', re.IGNORECASE)
-THINK_BLOCK_PATTERN = re.compile(r'<think>.*?</think>', re.DOTALL)
-THINK_BLOCK_UNCLOSED_PATTERN = re.compile(r'<think>.*$', re.DOTALL)
 GEMMA4_THINK_BLOCK_PATTERN = re.compile(r'<\|channel>thought\b.*?<channel\|>', re.DOTALL)
 GEMMA4_THINK_UNCLOSED_PATTERN = re.compile(r'<\|channel>thought\b.*$', re.DOTALL)
-INKLING2_THINK_BLOCK_PATTERN = re.compile(r'<\|content_thinking\|>.*?<\|end_message\|>', re.DOTALL)
-INKLING2_THINK_UNCLOSED_PATTERN = re.compile(r'<\|content_thinking\|>.*$', re.DOTALL)
 JSON_CODEBLOCK_PATTERN = re.compile(r'^```(?:json)?\s*|\s*```$', re.IGNORECASE | re.MULTILINE)
 
 
@@ -169,83 +181,99 @@ def _resolve_llm_path(llm_dir: str, filename: str) -> str:
             print(f"[llama-cpp_vlm] Note: folder_paths lookup failed for '{filename}'; using the LLM folder fallback.")
     return get_safe_model_path(llm_dir, filename)
 
-if _MTMD:
-    chat_handlers.append("DeepSeek-OCR")
-
+GenericMTMDChatHandler = _optional_chat_handler("GenericMTMDChatHandler")
+Qwen38ChatHandler = _optional_chat_handler("Qwen38ChatHandler")
+Qwen35ChatHandler = _optional_chat_handler("Qwen35ChatHandler")
+Qwen3VLChatHandler = _optional_chat_handler("Qwen3VLChatHandler")
+Qwen3ASRChatHandler = _optional_chat_handler("Qwen3ASRChatHandler")
+Qwen25VLChatHandler = _optional_chat_handler("Qwen25VLChatHandler")
+Gemma4ChatHandler = _optional_chat_handler("Gemma4ChatHandler")
 Gemma3ChatHandler = _optional_chat_handler("Gemma3ChatHandler")
+# v4.6 shipped under two class-name spellings across llama-cpp-python releases.
+MiniCPMv46ChatHandler = _optional_chat_handler("MiniCPMv46ChatHandler", "MiniCPMV46ChatHandler")
+MiniCPMv45ChatHandler = _optional_chat_handler("MiniCPMv45ChatHandler")
+GLM46VChatHandler = _optional_chat_handler("GLM46VChatHandler")
+GLM41VChatHandler = _optional_chat_handler("GLM41VChatHandler")
+LFM25VLChatHandler = _optional_chat_handler("LFM25VLChatHandler")
+LFM2VLChatHandler = _optional_chat_handler("LFM2VLChatHandler")
+Step3VLChatHandler = _optional_chat_handler("Step3VLChatHandler")
+ObsidianChatHandler = _optional_chat_handler("ObsidianChatHandler")
+PaddleOCRChatHandler = _optional_chat_handler("PaddleOCRChatHandler")
+GraniteDoclingChatHandler = _optional_chat_handler("GraniteDoclingChatHandler")
+
+# Organized dropdown order: default/generic, model families (newest first), specialized OCR, legacy.
+chat_handlers = ["None"]
+if GenericMTMDChatHandler is not None:
+    chat_handlers.append("Generic-MTMD")
+
+# Qwen family (Qwen4-35B-A3B and Qwen3/2.5 series)
+if _MTMD or Qwen4ChatHandler is not None:
+    chat_handlers += ["Qwen4", "Qwen4-Thinking"]
+if Qwen38ChatHandler is not None or Qwen35ChatHandler is not None:
+    chat_handlers += [
+        "Qwen3.8", "Qwen3.8-Thinking",
+        "Qwen3.6", "Qwen3.6-Thinking",
+        "Qwen3.5", "Qwen3.5-Thinking",
+    ]
+if Qwen3VLChatHandler is not None:
+    chat_handlers += ["Qwen3-VL", "Qwen3-VL-Thinking"]
+if Qwen3ASRChatHandler is not None:
+    chat_handlers.append("Qwen3-ASR")
+if Qwen25VLChatHandler is not None:
+    chat_handlers.append("Qwen2.5-VL")
+
+# Google Gemma family
+if Gemma4ChatHandler is not None:
+    chat_handlers += ["Gemma4", "Gemma4-Thinking"]
 if Gemma3ChatHandler is not None:
     chat_handlers.append("Gemma3")
 
-Gemma4ChatHandler = _optional_chat_handler("Gemma4ChatHandler")
-if Gemma4ChatHandler is not None:
-    chat_handlers += ["Gemma4", "Gemma4-Thinking"]
+# Inkling family
+if _MTMD or Inkling2ChatHandler is not None:
+    chat_handlers += ["Inkling2", "Inkling2-Thinking"]
 
-Qwen25VLChatHandler = _optional_chat_handler("Qwen25VLChatHandler")
-if Qwen25VLChatHandler is not None:
-    chat_handlers += ["Qwen2.5-VL", "MinerU2.5-Pro"]
+# MiniCPM family
+if MiniCPMv46ChatHandler is not None:
+    chat_handlers += ["MiniCPM-v4.6", "MiniCPM-v4.6-Thinking"]
+if MiniCPMv45ChatHandler is not None:
+    chat_handlers += ["MiniCPM-v4.5", "MiniCPM-v4.5-Thinking"]
+chat_handlers.append("MiniCPM-v2.6")
 
-Qwen3VLChatHandler = _optional_chat_handler("Qwen3VLChatHandler")
-if Qwen3VLChatHandler is not None:
-    chat_handlers += ["Qwen3-VL", "Qwen3-VL-Thinking"]
-
-Qwen38ChatHandler = _optional_chat_handler("Qwen38ChatHandler")
-Qwen35ChatHandler = _optional_chat_handler("Qwen35ChatHandler")
-if Qwen38ChatHandler is not None or Qwen35ChatHandler is not None:
-    chat_handlers += [
-        "Qwen3.5", "Qwen3.5-Thinking",
-        "Qwen3.6", "Qwen3.6-Thinking",
-        "Qwen3.8", "Qwen3.8-Thinking",
-    ]
-
-GLM46VChatHandler = _optional_chat_handler("GLM46VChatHandler")
-GLM41VChatHandler = _optional_chat_handler("GLM41VChatHandler")
-LFM2VLChatHandler = _optional_chat_handler("LFM2VLChatHandler")
+# GLM family
 if GLM46VChatHandler is not None:
     chat_handlers += ["GLM-4.6V", "GLM-4.6V-Thinking"]
 if GLM41VChatHandler is not None:
     chat_handlers.append("GLM-4.1V-Thinking")
+
+# LFM family
+if LFM25VLChatHandler is not None:
+    chat_handlers.append("LFM2.5-VL")
 if LFM2VLChatHandler is not None:
     chat_handlers.append("LFM2-VL")
 
-LFM25VLChatHandler = _optional_chat_handler("LFM25VLChatHandler")
-if LFM25VLChatHandler is not None:
-    chat_handlers.append("LFM2.5-VL")
-
-GraniteDoclingChatHandler = _optional_chat_handler("GraniteDoclingChatHandler")
+# Other vision & specialized OCR / document handlers
+if Step3VLChatHandler is not None:
+    chat_handlers.append("Step3-VL")
+if ObsidianChatHandler is not None:
+    chat_handlers.append("Obsidian")
+if _MTMD:
+    chat_handlers.append("DeepSeek-OCR")
+if Qwen25VLChatHandler is not None:
+    chat_handlers.append("MinerU2.5-Pro")
+if PaddleOCRChatHandler is not None:
+    chat_handlers.append("PaddleOCR-VL-1.5")
 if GraniteDoclingChatHandler is not None:
     chat_handlers.append("Granite-Docling")
 
-MiniCPMv45ChatHandler = _optional_chat_handler("MiniCPMv45ChatHandler")
-if MiniCPMv45ChatHandler is not None:
-    chat_handlers += ["MiniCPM-v4.5", "MiniCPM-v4.5-Thinking"]
+# Legacy vision handlers
+chat_handlers += ["LLaVA-1.6", "LLaVA-1.5", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha"]
 
-# v4.6 shipped under two class-name spellings across llama-cpp-python releases.
-MiniCPMv46ChatHandler = _optional_chat_handler("MiniCPMv46ChatHandler", "MiniCPMV46ChatHandler")
-if MiniCPMv46ChatHandler is not None:
-    chat_handlers += ["MiniCPM-v4.6", "MiniCPM-v4.6-Thinking"]
-
-PaddleOCRChatHandler = _optional_chat_handler("PaddleOCRChatHandler")
-if PaddleOCRChatHandler is not None:
-    chat_handlers.append("PaddleOCR-VL-1.5")
-
-Qwen3ASRChatHandler = _optional_chat_handler("Qwen3ASRChatHandler")
-if Qwen3ASRChatHandler is not None:
-    chat_handlers.append("Qwen3-ASR")
-
-Step3VLChatHandler = _optional_chat_handler("Step3VLChatHandler")
-if Step3VLChatHandler is not None:
-    chat_handlers.append("Step3-VL")
-
-GenericMTMDChatHandler = _optional_chat_handler("GenericMTMDChatHandler")
-if GenericMTMDChatHandler is not None:
-    chat_handlers.append("Generic-MTMD")
-
-ObsidianChatHandler = _optional_chat_handler("ObsidianChatHandler")
-if ObsidianChatHandler is not None:
-    chat_handlers.append("Obsidian")
-
-if _MTMD or Inkling2ChatHandler is not None:
-    chat_handlers += ["Inkling2", "Inkling2-Thinking"]
+_TEXT_HANDLER_FACTORY_ATTRS = {
+    "Inkling2": "create_inkling2_text_chat_handler",
+    "Inkling2-Thinking": "create_inkling2_text_chat_handler",
+    "Qwen4": "create_qwen4_text_chat_handler",
+    "Qwen4-Thinking": "create_qwen4_text_chat_handler",
+}
 
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:
@@ -302,6 +330,8 @@ class LLAMA_CPP_STORAGE:
     def load_model(cls, config):
         def get_chat_handler(chat_handler):
             match chat_handler:
+                case "Qwen4"|"Qwen4-Thinking":
+                    return Qwen4ChatHandler
                 case "Qwen3.5"|"Qwen3.5-Thinking"|"Qwen3.6"|"Qwen3.6-Thinking"|"Qwen3.8"|"Qwen3.8-Thinking":
                     return Qwen38ChatHandler if Qwen38ChatHandler is not None else Qwen35ChatHandler
                 case "Qwen3-VL"|"Qwen3-VL-Thinking":
@@ -412,8 +442,11 @@ class LLAMA_CPP_STORAGE:
                     kwargs["chat_format"] = None
                 if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"] and "force_reasoning" in handler_params:
                     kwargs["force_reasoning"] = think_mode
-                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Gemma4", "Inkling2"]) and "enable_thinking" in handler_params:
+                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Qwen4", "Gemma4", "Inkling2"]) and "enable_thinking" in handler_params:
                     kwargs["enable_thinking"] = think_mode
+                elif "Qwen4" in chat_handler and "extra_template_arguments" in handler_params:
+                    # Qwen4 uses the GGUF's built-in template; toggle thinking via a template argument.
+                    kwargs["extra_template_arguments"] = {"enable_thinking": think_mode}
 
                 if _MTMD or "image_max_tokens" in handler_params:
                     if not handler_params or "image_max_tokens" in handler_params:
@@ -444,8 +477,9 @@ class LLAMA_CPP_STORAGE:
                 if vram_limit != -1 and gguf_layer_size > 0:
                     n_gpu_layers = max(1, int(vram_limit / gguf_layer_size))
                 if handler is not None:
-                    if chat_handler in ("Inkling2", "Inkling2-Thinking"):
-                        cls.chat_handler = create_inkling2_text_chat_handler(enable_thinking=("Thinking" in chat_handler))
+                    text_factory_attr = _TEXT_HANDLER_FACTORY_ATTRS.get(chat_handler)
+                    if text_factory_attr is not None:
+                        cls.chat_handler = globals()[text_factory_attr](enable_thinking=("Thinking" in chat_handler))
                         if cls.chat_handler is None:
                             print(f"[llama-cpp_vlm] Note: mmproj is 'None'; skipping MTMD chat_handler '{chat_handler}' and using the model's built-in chat template.")
                     else:
@@ -497,7 +531,23 @@ class LLAMA_CPP_STORAGE:
             n_threads = config.get("n_threads", 0)
             if n_threads > 0 and "n_threads" in llama_init_params:
                 llama_kwargs["n_threads"] = n_threads
-                
+
+            shard_names = [s.strip() for s in str(config.get("model_shards", "") or "").split(",") if s.strip()]
+            if shard_names:
+                shard_paths = [p for p in (_resolve_llm_path(llm_dir, name) for name in shard_names) if p]
+                if shard_paths:
+                    if "model_shards" in llama_init_params:
+                        llama_kwargs["model_shards"] = shard_paths
+                    else:
+                        print("[llama-cpp_vlm] Note: 'model_shards' is not supported by this llama-cpp-python build; loading without extra shards.")
+
+            n_cpu_moe = config.get("n_cpu_moe", 0)
+            if n_cpu_moe and n_cpu_moe > 0:
+                if "n_cpu_moe" in llama_init_params:
+                    llama_kwargs["n_cpu_moe"] = n_cpu_moe
+                else:
+                    print("[llama-cpp_vlm] Note: 'n_cpu_moe' is not supported by this llama-cpp-python build; loading with default MoE placement.")
+
             speculative_mode = config.get("speculative_mode", "auto")
             draft_model = config.get("draft_model", "None")
             draft_model_path = ""
@@ -787,19 +837,12 @@ def strip_think_block(text: str) -> str:
     """Sanitize output text by stripping reasoning blocks (<think>, Gemma 4 <|channel>thought, Inkling 2 <|content_thinking|>)."""
     if not text:
         return ""
-    cleaned = THINK_BLOCK_PATTERN.sub('', text)
-    cleaned = THINK_BLOCK_UNCLOSED_PATTERN.sub('', cleaned)
-    if "</think>" in cleaned:
-        cleaned = cleaned.rsplit("</think>", 1)[-1]
+    cleaned = redact_qwen4_thinking_output(text)
     cleaned = GEMMA4_THINK_BLOCK_PATTERN.sub('', cleaned)
     cleaned = GEMMA4_THINK_UNCLOSED_PATTERN.sub('', cleaned)
     if "<channel|>" in cleaned:
         cleaned = cleaned.rsplit("<channel|>", 1)[-1]
-    cleaned = INKLING2_THINK_BLOCK_PATTERN.sub('', cleaned)
-    cleaned = INKLING2_THINK_UNCLOSED_PATTERN.sub('', cleaned)
-    for tok in ("<|message_model|>", "<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>"):
-        cleaned = cleaned.replace(tok, "")
-    return cleaned.strip()
+    return redact_inkling2_thinking_output(cleaned)
 
 def _flatten_image_tensors(val) -> list:
     results = []
@@ -904,6 +947,15 @@ class llama_cpp_model_loader:
                     "default": "None",
                     "tooltip": "Optional draft / sidecar model for DFlash / DFlash2 / LiliCorr / DSpark / MTP / Eagle3 speculative decoding (llama-cpp-python 0.4.9+).\nNote: In llama-cpp-python 0.4.3+, MTP supports multimodal image chat (0.4.7+ adds NextN device hidden-state transfer and Gemma4 assistant multimodal prefill). In 0.4.9+, DFlash / DFlash2 / DSpark / LiliCorr also support MTMD multimodal image chat (including Inkling 2 Mini with DFlash2 / DSpark). Engines without media support (supports_predecoded_media=False) are automatically bypassed on multimodal inputs."
                 }),
+                "model_shards": ("STRING", {
+                    "default": "",
+                    "tooltip": "Comma-separated extra GGUF shard filenames (e.g. a Qwen4 PLE table like 'ple-Q8_0.gguf'). Resolved from the LLM folder and passed to llama-cpp-python's model_shards for split-GGUF models (0.4.10+)."
+                }),
+                "n_cpu_moe": ("INT", {
+                    "default": 0,
+                    "min": 0, "max": 256, "step": 1,
+                    "tooltip": "Keep the MoE expert weights of the first N layers on CPU (0 = keep all MoE weights on GPU). Useful for large MoE models such as Qwen4-35B-A3B when VRAM is tight."
+                }),
             }
         }
 
@@ -912,7 +964,7 @@ class llama_cpp_model_loader:
     FUNCTION = "loadmodel"
     CATEGORY = "llama-cpp-vlm"
     
-    def loadmodel(self, model, mmproj="None", chat_handler="None", n_ctx=16384, vram_limit=-1, image_min_tokens=1024, image_max_tokens=4096, n_batch=2048, n_ubatch=512, enable_mtp=False, flash_attn=True, offload_kqv=True, kv_cache_type="f16", n_threads=0, speculative_mode="auto", draft_model="None"):
+    def loadmodel(self, model, mmproj="None", chat_handler="None", n_ctx=16384, vram_limit=-1, image_min_tokens=1024, image_max_tokens=4096, n_batch=2048, n_ubatch=512, enable_mtp=False, flash_attn=True, offload_kqv=True, kv_cache_type="f16", n_threads=0, speculative_mode="auto", draft_model="None", model_shards="", n_cpu_moe=0):
         custom_config = {
             "model": model,
             "mmproj": mmproj,
@@ -929,7 +981,9 @@ class llama_cpp_model_loader:
             "kv_cache_type": kv_cache_type,
             "n_threads": n_threads,
             "speculative_mode": speculative_mode,
-            "draft_model": draft_model
+            "draft_model": draft_model,
+            "model_shards": model_shards,
+            "n_cpu_moe": n_cpu_moe
         }
         if not LLAMA_CPP_STORAGE.llm or LLAMA_CPP_STORAGE.current_config != custom_config:
             print("[llama-cpp_vlm] Loading model...")
@@ -1143,7 +1197,7 @@ class llama_cpp_instruct_adv:
             raise RuntimeError(
                 f"Multimodal Context Limit Exceeded ({e}).\n\n"
                 f"Your prompt and images generated more tokens than n_ctx={n_ctx}.\n"
-                f"Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
+                f"Qwen4 / Qwen3.8 / Qwen3.6 / Qwen3.5 and M-RoPE models do not support context shifting in llama.cpp.\n"
                 f"👉 Solution: Please increase 'n_ctx' in the Llama-cpp Model Loader node (e.g. from {n_ctx} to 16384 or 32768)."
             ) from e
 
@@ -1251,6 +1305,7 @@ class llama_cpp_instruct_adv:
                 if "reasoning_end" in completion_params and "reasoning_end" not in final_params:
                     final_params["reasoning_end"] = "<|end_message|>"
             elif active_chat_handler in (
+                "Qwen4-Thinking",
                 "Qwen3.5-Thinking", "Qwen3.6-Thinking", "Qwen3.8-Thinking",
                 "Qwen3-VL-Thinking", "MiniCPM-v4.5-Thinking", "MiniCPM-v4.6-Thinking",
                 "GLM-4.6V-Thinking",
@@ -1455,6 +1510,7 @@ class llama_cpp_instruct_adv:
             LLAMA_CPP_STORAGE.clean()
         else:
             if active_chat_handler in (
+                "Qwen4", "Qwen4-Thinking",
                 "Qwen3.5", "Qwen3.5-Thinking",
                 "Qwen3.6", "Qwen3.6-Thinking",
                 "Qwen3.8", "Qwen3.8-Thinking"
@@ -1499,7 +1555,7 @@ class llama_cpp_parameters:
                 "frequency_penalty": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.01}),
                 "presence_penalty": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.01}),
                 "stop": ("STRING", {"default": "", "multiline": False, "tooltip": "Comma-separated list of stop phrases to halt generation (e.g. '###, \\n\\n')."}),
-                "reasoning_budget": ("INT", {"default": -1, "min": -1, "max": 32768, "step": 64, "tooltip": "Token budget for thinking models like Gemma4-Thinking / Qwen3.8-Thinking (-1 = no budget limit)."}),
+                "reasoning_budget": ("INT", {"default": -1, "min": -1, "max": 32768, "step": 64, "tooltip": "Token budget for thinking models like Gemma4-Thinking / Qwen4-Thinking / Qwen3.8-Thinking (-1 = no budget limit)."}),
                 "state_uid": ("INT", {
                     "default": -1, "min": -1, "max": 999999, "step": 1,
                     "tooltip": "Use a specific ID to save the conversation state.\n(-1 = use node's unique_id)"
