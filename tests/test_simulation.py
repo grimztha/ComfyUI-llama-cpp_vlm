@@ -49,14 +49,13 @@ if "llama_cpp" not in sys.modules:
     class DummyHandler:
         def __init__(self, **kwargs): pass
     for h_name in [
-        "Llava15ChatHandler", "Llava16ChatHandler", "MoondreamChatHandler",
-        "NanoLlavaChatHandler", "Llama3VisionAlphaChatHandler", "MiniCPMv26ChatHandler",
+        "MiniCPMv26ChatHandler",
         "MTMDChatHandler", "Gemma3ChatHandler", "Gemma4ChatHandler",
         "Qwen25VLChatHandler", "Qwen3VLChatHandler", "Qwen35ChatHandler", "Qwen38ChatHandler",
-        "GLM46VChatHandler", "LFM2VLChatHandler", "GLM41VChatHandler",
-        "LFM25VLChatHandler", "GraniteDoclingChatHandler", "MiniCPMv45ChatHandler",
-        "MiniCPMv46ChatHandler", "PaddleOCRChatHandler", "Qwen3ASRChatHandler", "Step3VLChatHandler",
-        "GenericMTMDChatHandler", "ObsidianChatHandler"
+        "GLM46VChatHandler", "GLM41VChatHandler",
+        "MiniCPMv45ChatHandler",
+        "MiniCPMv46ChatHandler", "Qwen3ASRChatHandler",
+        "GenericMTMDChatHandler"
     ]:
         setattr(chat_fmt, h_name, DummyHandler)
     llama_cpp.llama_chat_format = chat_fmt
