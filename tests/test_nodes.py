@@ -51,14 +51,13 @@ if "llama_cpp" not in sys.modules:
     class DummyHandler:
         def __init__(self, **kwargs): pass
     for h_name in [
-        "Llava15ChatHandler", "Llava16ChatHandler", "MoondreamChatHandler",
-        "NanoLlavaChatHandler", "Llama3VisionAlphaChatHandler", "MiniCPMv26ChatHandler",
+        "MiniCPMv26ChatHandler",
         "MTMDChatHandler", "Gemma3ChatHandler", "Gemma4ChatHandler",
         "Qwen25VLChatHandler", "Qwen3VLChatHandler", "Qwen35ChatHandler", "Qwen38ChatHandler",
-        "GLM46VChatHandler", "LFM2VLChatHandler", "GLM41VChatHandler",
-        "LFM25VLChatHandler", "GraniteDoclingChatHandler", "MiniCPMv45ChatHandler",
-        "MiniCPMv46ChatHandler", "MiniCPMV46ChatHandler", "PaddleOCRChatHandler", "Qwen3ASRChatHandler", "Step3VLChatHandler",
-        "GenericMTMDChatHandler", "ObsidianChatHandler"
+        "GLM46VChatHandler", "GLM41VChatHandler",
+        "MiniCPMv45ChatHandler",
+        "MiniCPMv46ChatHandler", "MiniCPMV46ChatHandler", "Qwen3ASRChatHandler",
+        "GenericMTMDChatHandler"
     ]:
         setattr(chat_fmt, h_name, DummyHandler)
     llama_cpp.llama_chat_format = chat_fmt
@@ -203,11 +202,8 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         qwen_indices = [handlers.index(name) for name in qwen_expected]
         self.assertEqual(qwen_indices, sorted(qwen_indices))
         self.assertEqual(handlers[qwen_indices[0]:qwen_indices[-1] + 1], qwen_expected)
-        # Legacy models placed after modern/specialized families
-        self.assertLess(handlers.index("Gemma4"), handlers.index("LLaVA-1.6"))
-        self.assertLess(handlers.index("Inkling2"), handlers.index("LLaVA-1.6"))
+        # MiniCPM-v4.6 placed before MiniCPM-v2.6
         self.assertLess(handlers.index("MiniCPM-v4.6"), handlers.index("MiniCPM-v2.6"))
-        self.assertLess(handlers.index("DeepSeek-OCR"), handlers.index("LLaVA-1.5"))
 
     def test_qwen4_support(self):
         for model_name in ["Qwen4", "Qwen4-Thinking"]:
@@ -737,10 +733,6 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         # Test stats clear
         nodes.LLAMA_CPP_STATS.clear(test_session)
         self.assertIsNone(nodes.LLAMA_CPP_STATS.get(test_session))
-
-    def test_obsidian_chat_handler_registered(self):
-        """Verify Obsidian handler is registered in chat_handlers list."""
-        self.assertIn("Obsidian", nodes.chat_handlers)
 
     def test_minicpm_v46_chat_handler_registered(self):
         """Verify MiniCPM-v4.6 handlers are registered in chat_handlers list for 0.4.1+."""
