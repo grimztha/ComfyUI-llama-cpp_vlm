@@ -107,12 +107,32 @@ secrets/
 *.key
 *.cert
 
+# Tests (local validation only, not shipped)
+tests/
+
+# Downloaded wheels / local installs
+*.whl
+
 # Agent & local workflow rules
 .agents/
+.opencode/
+.cline/
+.aider*
+.continue/
+.kiro/
+.roo/
+.windsurf/
+.trae/
+.codeium/
+.crush/
+.qwen/
 GEMINI.md
 AGENTS.md
 CLAUDE.md
 .cursorrules
+.opencode.json
+.aider.chat.history.md
+.aider.input.history
 
 # Scratch and ad-hoc validation files
 scratch/
