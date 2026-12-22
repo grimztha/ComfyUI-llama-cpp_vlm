@@ -32,7 +32,10 @@ INKLING2_IMAGE_TAG = "<|content_image|><|unused_200054|>"
 INKLING2_THINKING_START_TOKEN = "<|content_thinking|>"
 INKLING2_TEXT_START_TOKEN = "<|content_text|>"
 
-INKLING2_THINK_BLOCK_PATTERN = re.compile(r"<\|content_thinking\|>.*?<\|end_message\|>", re.DOTALL)
+INKLING2_THINK_BLOCK_PATTERN = re.compile(
+    r"<\|content_thinking\|>.*?(?:<\|end_message\|>|<\|content_text\|>|<\|content_model_end_sampling\|>)",
+    re.DOTALL,
+)
 INKLING2_THINK_UNCLOSED_PATTERN = re.compile(r"<\|content_thinking\|>.*$", re.DOTALL)
 INKLING2_OUTPUT_TOKENS_TO_STRIP = (
     "<|message_model|>",
@@ -211,6 +214,9 @@ INKLING2_CHAT_TEMPLATE = (
     "{%- if not state.effort_emitted -%}\n"
     "    {{- emit_thinking_effort() -}}\n"
     "{%- endif -%}\n"
+    "{%- if add_generation_prompt is defined and add_generation_prompt -%}\n"
+    '    {{- "< |message_model|>" -}}\n'
+    "{%- endif -%}\n"
 )
 
 
@@ -243,10 +249,17 @@ class Inkling2ChatHandler(_BaseMTMDHandler):
         self.enable_thinking = bool(enable_thinking)
         if reasoning_effort is None:
             reasoning_effort = "high" if self.enable_thinking else "none"
+        if isinstance(reasoning_effort, str):
+            reasoning_effort = reasoning_effort.strip()
+            if reasoning_effort.lower() not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                raise ValueError(f"Unsupported reasoning_effort: {reasoning_effort!r}.")
+            reasoning_effort = reasoning_effort.lower()
+        elif isinstance(reasoning_effort, (int, float)) and not 0.0 <= float(reasoning_effort) <= 0.99:
+            raise ValueError(f"reasoning_effort must be in [0.0, 0.99], got {reasoning_effort!r}.")
         self.reasoning_effort = reasoning_effort
 
         extra_args = dict(kwargs.pop("extra_template_arguments", None) or {})
-        extra_args.setdefault("reasoning_effort", self.reasoning_effort)
+        extra_args["reasoning_effort"] = self.reasoning_effort
         kwargs["extra_template_arguments"] = extra_args
 
         if _BaseMTMDHandler is object:
@@ -280,12 +293,16 @@ class Inkling2ChatHandler(_BaseMTMDHandler):
         except Exception:
             if hasattr(super(), "_change_chat_template"):
                 super()._change_chat_template(new_template)
+            else:
+                raise
 
     def __call__(self, **kwargs: Any):
         """Inject Inkling 2 reasoning_effort and stop tokens into the MTMD request."""
+        if _BaseMTMDHandler is object:
+            raise RuntimeError("Inkling2ChatHandler requires an MTMD chat handler base from llama_cpp")
         extra_args = getattr(self, "extra_template_arguments", None)
         if isinstance(extra_args, dict):
-            extra_args.setdefault("reasoning_effort", self.reasoning_effort)
+            extra_args["reasoning_effort"] = self.reasoning_effort
         kwargs["stop"] = _merge_stop_tokens(kwargs.get("stop"), self.INKLING2_EOS_TOKEN)
         response = super().__call__(**kwargs)
         # Non-thinking flavour: redact any thinking the model still emits inline.

@@ -181,6 +181,13 @@ class Qwen4ChatHandler(_BaseMTMDHandler):
     QWEN4_EOS_TOKEN = QWEN4_EOS_TOKEN
     CHAT_FORMAT = QWEN4_FALLBACK_CHAT_TEMPLATE
 
+    _base_media_tags = list(getattr(_BaseMTMDHandler, "KNOWN_MEDIA_TAGS", []))
+    KNOWN_MEDIA_TAGS = list(_base_media_tags)
+    for _tag in ("< |vision_start|>", "< |image_pad|>", "< |video_pad|>", "< |vision_end|>"):
+        if _tag not in KNOWN_MEDIA_TAGS:
+            KNOWN_MEDIA_TAGS.append(_tag)
+    del _base_media_tags, _tag
+
     def __init__(
         self,
         mmproj_path: Optional[str] = None,
@@ -198,7 +205,7 @@ class Qwen4ChatHandler(_BaseMTMDHandler):
 
         if _BaseMTMDHandler is object:
             self.mmproj_path = mmproj_path
-            self.chat_format = chat_format
+            self.chat_format = chat_format if chat_format is not None else self.CHAT_FORMAT
             self.extra_template_arguments = extra_args
             return
 
@@ -209,8 +216,30 @@ class Qwen4ChatHandler(_BaseMTMDHandler):
         if not isinstance(getattr(self, "extra_template_arguments", None), dict):
             self.extra_template_arguments = extra_args
 
+    def _change_chat_template(self, new_template: str):
+        """Compile Jinja templates with IgnoreGenerationTags and custom tojson support."""
+        try:
+            from llama_cpp.llama_chat_format import ImmutableSandboxedEnvironment, Jinja2ChatFormatter
+
+            environment = ImmutableSandboxedEnvironment(
+                trim_blocks=True,
+                lstrip_blocks=True,
+                extensions=[Jinja2ChatFormatter.IgnoreGenerationTags, "jinja2.ext.loopcontrols"],
+            )
+            environment.filters["tojson"] = Jinja2ChatFormatter.tojson
+            environment.globals["raise_exception"] = Jinja2ChatFormatter.raise_exception
+            environment.globals["strftime_now"] = Jinja2ChatFormatter.strftime_now
+            self.chat_template = environment.from_string(new_template)
+        except Exception:
+            if hasattr(super(), "_change_chat_template"):
+                super()._change_chat_template(new_template)
+            else:
+                raise
+
     def __call__(self, **kwargs: Any):
         """Inject Qwen4 enable_thinking and stop tokens, redacting thinking when disabled."""
+        if _BaseMTMDHandler is object:
+            raise RuntimeError("Qwen4ChatHandler requires an MTMD chat handler base from llama_cpp")
         extra_args = getattr(self, "extra_template_arguments", None)
         if isinstance(extra_args, dict):
             extra_args["enable_thinking"] = self.enable_thinking

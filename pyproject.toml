@@ -2,6 +2,8 @@
 name = "llama-cpp_vlm"
 description = "Run LLM/VLM models natively in ComfyUI based on llama.cpp"
 version = "1.2.8"
+readme = "README.md"
+requires-python = ">=3.10,<3.15"
 license = {file = "LICENSE"} 
 classifiers = [
 #     # For OS-independent nodes (works on all operating systems)
@@ -27,21 +29,21 @@ dependencies = [
     "gguf",
     "tqdm",
     # llama-cpp-python: platform-specific builds of the JamePeng fork (mirrors requirements.txt)
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu130-win-20261205/llama_cpp_python-0.4.10%2Bcu130-cp310-cp310-win_amd64.whl; python_version == "3.10" and platform_system == "Windows"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu130-win-20261205/llama_cpp_python-0.4.10%2Bcu130-cp311-cp311-win_amd64.whl; python_version == "3.11" and platform_system == "Windows"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu130-win-20261205/llama_cpp_python-0.4.10%2Bcu130-cp312-cp312-win_amd64.whl; python_version == "3.12" and platform_system == "Windows"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu130-win-20261205/llama_cpp_python-0.4.10%2Bcu130-cp313-cp313-win_amd64.whl; python_version == "3.13" and platform_system == "Windows"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu130-win-20261205/llama_cpp_python-0.4.10%2Bcu130-cp314-cp314-win_amd64.whl; python_version == "3.14" and platform_system == "Windows"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu131-linux-20261205/llama_cpp_python-0.4.10%2Bcu131-cp310-cp310-linux_x86_64.whl; python_version == "3.10" and platform_system == "Linux"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu131-linux-20261205/llama_cpp_python-0.4.10%2Bcu131-cp311-cp311-linux_x86_64.whl; python_version == "3.11" and platform_system == "Linux"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu131-linux-20261205/llama_cpp_python-0.4.10%2Bcu131-cp312-cp312-linux_x86_64.whl; python_version == "3.12" and platform_system == "Linux"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu131-linux-20261205/llama_cpp_python-0.4.10%2Bcu131-cp313-cp313-linux_x86_64.whl; python_version == "3.13" and platform_system == "Linux"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-cu131-linux-20261205/llama_cpp_python-0.4.10%2Bcu131-cp314-cp314-linux_x86_64.whl; python_version == "3.14" and platform_system == "Linux"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-Metal-macos-20261205/llama_cpp_python-0.4.10-cp310-cp310-macosx_11_0_arm64.whl; python_version == "3.10" and platform_system == "Darwin"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-Metal-macos-20261205/llama_cpp_python-0.4.10-cp311-cp311-macosx_11_0_arm64.whl; python_version == "3.11" and platform_system == "Darwin"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-Metal-macos-20261205/llama_cpp_python-0.4.10-cp312-cp312-macosx_11_0_arm64.whl; python_version == "3.12" and platform_system == "Darwin"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-Metal-macos-20261205/llama_cpp_python-0.4.10-cp313-cp313-macosx_11_0_arm64.whl; python_version == "3.13" and platform_system == "Darwin"',
-    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.10-Metal-macos-20261205/llama_cpp_python-0.4.10-cp314-cp314-macosx_11_0_arm64.whl; python_version == "3.14" and platform_system == "Darwin"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu130-win-20261219/llama_cpp_python-0.4.11%2Bcu130-cp310-cp310-win_amd64.whl; python_version == "3.10" and platform_system == "Windows"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu130-win-20261219/llama_cpp_python-0.4.11%2Bcu130-cp311-cp311-win_amd64.whl; python_version == "3.11" and platform_system == "Windows"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu130-win-20261219/llama_cpp_python-0.4.11%2Bcu130-cp312-cp312-win_amd64.whl; python_version == "3.12" and platform_system == "Windows"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu130-win-20261219/llama_cpp_python-0.4.11%2Bcu130-cp313-cp313-win_amd64.whl; python_version == "3.13" and platform_system == "Windows"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu130-win-20261219/llama_cpp_python-0.4.11%2Bcu130-cp314-cp314-win_amd64.whl; python_version == "3.14" and platform_system == "Windows"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu131-linux-20261219/llama_cpp_python-0.4.11%2Bcu131-cp310-cp310-linux_x86_64.whl; python_version == "3.10" and platform_system == "Linux"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu131-linux-20261219/llama_cpp_python-0.4.11%2Bcu131-cp311-cp311-linux_x86_64.whl; python_version == "3.11" and platform_system == "Linux"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu131-linux-20261219/llama_cpp_python-0.4.11%2Bcu131-cp312-cp312-linux_x86_64.whl; python_version == "3.12" and platform_system == "Linux"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu131-linux-20261219/llama_cpp_python-0.4.11%2Bcu131-cp313-cp313-linux_x86_64.whl; python_version == "3.13" and platform_system == "Linux"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-cu131-linux-20261219/llama_cpp_python-0.4.11%2Bcu131-cp314-cp314-linux_x86_64.whl; python_version == "3.14" and platform_system == "Linux"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-Metal-macos-20261219/llama_cpp_python-0.4.11-cp310-cp310-macosx_11_0_arm64.whl; python_version == "3.10" and platform_system == "Darwin"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-Metal-macos-20261219/llama_cpp_python-0.4.11-cp311-cp311-macosx_11_0_arm64.whl; python_version == "3.11" and platform_system == "Darwin"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-Metal-macos-20261219/llama_cpp_python-0.4.11-cp312-cp312-macosx_11_0_arm64.whl; python_version == "3.12" and platform_system == "Darwin"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-Metal-macos-20261219/llama_cpp_python-0.4.11-cp313-cp313-macosx_11_0_arm64.whl; python_version == "3.13" and platform_system == "Darwin"',
+    'llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.11-Metal-macos-20261219/llama_cpp_python-0.4.11-cp314-cp314-macosx_11_0_arm64.whl; python_version == "3.14" and platform_system == "Darwin"',
 ]
 
 [project.urls]

@@ -1,6 +1,7 @@
 import os
 import io
 import gc
+import hashlib
 import re
 import json
 import time
@@ -21,6 +22,11 @@ try:
         create_inkling2_text_chat_handler,
         redact_inkling2_thinking_output,
     )
+    from .support.muse_glimmer_chat_handler import (
+        MuseGlimmerChatHandler,
+        create_muse_glimmer_text_chat_handler,
+        redact_muse_glimmer_thinking_output,
+    )
     from .support.qwen4_chat_handler import (
         Qwen4ChatHandler,
         create_qwen4_text_chat_handler,
@@ -34,6 +40,11 @@ except ImportError:
         Inkling2ChatHandler,
         create_inkling2_text_chat_handler,
         redact_inkling2_thinking_output,
+    )
+    from support.muse_glimmer_chat_handler import (
+        MuseGlimmerChatHandler,
+        create_muse_glimmer_text_chat_handler,
+        redact_muse_glimmer_thinking_output,
     )
     from support.qwen4_chat_handler import (
         Qwen4ChatHandler,
@@ -221,6 +232,10 @@ if Gemma3ChatHandler is not None:
 if _MTMD or Inkling2ChatHandler is not None:
     chat_handlers += ["Inkling2", "Inkling2-Thinking"]
 
+# Muse Glimmer family
+if _MTMD or MuseGlimmerChatHandler is not None:
+    chat_handlers += ["MuseGlimmer1.5", "MuseGlimmer1.5-Thinking"]
+
 # MiniCPM family
 if MiniCPMv46ChatHandler is not None:
     chat_handlers += ["MiniCPM-v4.6", "MiniCPM-v4.6-Thinking"]
@@ -237,6 +252,8 @@ if GLM41VChatHandler is not None:
 _TEXT_HANDLER_FACTORY_ATTRS = {
     "Inkling2": "create_inkling2_text_chat_handler",
     "Inkling2-Thinking": "create_inkling2_text_chat_handler",
+    "MuseGlimmer1.5": "create_muse_glimmer_text_chat_handler",
+    "MuseGlimmer1.5-Thinking": "create_muse_glimmer_text_chat_handler",
     "Qwen4": "create_qwen4_text_chat_handler",
     "Qwen4-Thinking": "create_qwen4_text_chat_handler",
 }
@@ -324,6 +341,8 @@ class LLAMA_CPP_STORAGE:
                     return GenericMTMDChatHandler
                 case "Inkling2"|"Inkling2-Thinking":
                     return Inkling2ChatHandler
+                case "MuseGlimmer1.5"|"MuseGlimmer1.5-Thinking":
+                    return MuseGlimmerChatHandler
                 case "None":
                     return None
                 case _:
@@ -384,7 +403,7 @@ class LLAMA_CPP_STORAGE:
                     kwargs["chat_format"] = None
                 if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"] and "force_reasoning" in handler_params:
                     kwargs["force_reasoning"] = think_mode
-                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Qwen4", "Gemma4", "Inkling2"]) and "enable_thinking" in handler_params:
+                elif any(name in chat_handler for name in ["MiniCPM-v4.5", "MiniCPM-v4.6", "GLM-4.6V", "GLM-4.1V", "Qwen3.5", "Qwen3.6", "Qwen3.8", "Qwen4", "Gemma4", "Inkling2", "MuseGlimmer1.5"]) and "enable_thinking" in handler_params:
                     kwargs["enable_thinking"] = think_mode
                 elif "Qwen4" in chat_handler and "extra_template_arguments" in handler_params:
                     # Qwen4 uses the GGUF's built-in template; toggle thinking via a template argument.
@@ -784,7 +803,8 @@ def strip_think_block(text: str) -> str:
     cleaned = GEMMA4_THINK_UNCLOSED_PATTERN.sub('', cleaned)
     if "<channel|>" in cleaned:
         cleaned = cleaned.rsplit("<channel|>", 1)[-1]
-    return redact_inkling2_thinking_output(cleaned)
+    cleaned = redact_inkling2_thinking_output(cleaned)
+    return redact_muse_glimmer_thinking_output(cleaned)
 
 def _flatten_image_tensors(val) -> list:
     results = []
@@ -1004,9 +1024,14 @@ class llama_cpp_instruct_adv:
         if seed is None or seed == -1:
             return float("nan")
         video_path_val = video_path or kwargs.get("video_path", "")
-        if video_path_val:
-            return f"{seed}_{save_states}_{video_path_val}"
-        return f"{seed}_{save_states}"
+        # Hash every input that changes the output, not just seed/save_states,
+        # so prompt/mode/size/parameter edits invalidate the cache.
+        fingerprint = hashlib.md5(
+            repr((preset_prompt, custom_prompt, system_prompt, inference_mode,
+                  max_frames, max_size, force_offload, video_path_val,
+                  parameters)).encode("utf-8", "replace")
+        ).hexdigest()
+        return f"{seed}_{save_states}_{fingerprint}"
 
     def sanitize_seed(self, seed, offset=0):
         if seed is None or seed == -1:

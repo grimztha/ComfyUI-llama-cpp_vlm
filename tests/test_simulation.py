@@ -171,7 +171,7 @@ class TestEndToEndSimulation(unittest.TestCase):
         self.assertTrue(math.isnan(changed_random))
         
         changed_fixed = inst.IS_CHANGED(None, "", "", "", "batch", 1, 256, 12345, False, False, None)
-        self.assertEqual(changed_fixed, "12345_False")
+        self.assertTrue(changed_fixed.startswith("12345_False_"))
 
         sanitized_rand = inst.sanitize_seed(-1)
         self.assertTrue(0 <= sanitized_rand <= 0x7fffffff)

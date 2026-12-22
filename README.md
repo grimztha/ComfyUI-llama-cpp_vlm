@@ -7,7 +7,7 @@ An advanced, high-performance ComfyUI custom node suite for running Large Langua
 ## 🌟 Key Features in This Fork
 
 ### 🖼️ Multi-Image & Video Tagging Workflows
-* **Dedicated Dynamic Sockets (`image_0`..`image_8`, `video_0`):** Features 9 reference image inputs and a dedicated video input with smooth dynamic canvas expansion.
+* **Dedicated Dynamic Sockets (`image_0`..`image_8`, `video_0`..`video_8`):** Features 9 reference image inputs and 9 video-frame inputs with smooth dynamic canvas expansion.
 * **Inline Tagging & Placeholder Interleaving:** Reference specific images directly in your prompt using tags like `<Picture 1>`, `<Picture 2>`, `<image_0>`, `<image_1>`. Visual tokens are placed at exact placeholder positions.
 * **Ultra-High Resolution (`max_size = 4096`):** Supports high-resolution image inputs out of the box without downscaling artifacts.
 
@@ -16,6 +16,7 @@ An advanced, high-performance ComfyUI custom node suite for running Large Langua
 * **Qwen 3.8, Qwen 3.6 & Qwen 3.5 Series:** Full support for `Qwen3.8`, `Qwen3.8-Thinking`, `Qwen3.6`, `Qwen3.6-Thinking`, `Qwen3.5`, `Qwen3.5-Thinking`, `Qwen3-VL`, and `Qwen2.5-VL`.
 * **Qwen 4 Series (Qwen4-35B-A3B):** Dedicated `Qwen4` (non-thinking with `enable_thinking=False` and thinking-block redaction) and `Qwen4-Thinking` handlers for both multimodal and text-only inference (**`llama-cpp-python` 0.4.10+**), with split-GGUF PLE shards (`model_shards`), MoE CPU offload (`n_cpu_moe`), and MTP speculative drafting.
 * **Inkling 2 Mini:** Dedicated `Inkling2` (low-latency non-thinking via `reasoning_effort="none"`) and `Inkling2-Thinking` handlers with custom Jinja2 chat template and multimodal DFlash2 / DSpark support (**`llama-cpp-python` 0.4.9+**).
+* **Muse Glimmer 1.5:** Dedicated `MuseGlimmer1.5` (non-thinking via `reasoning_effort="low"` with `assistant to self` reasoning redaction) and `MuseGlimmer1.5-Thinking` (`reasoning_effort="xhigh"`) handlers embedding the official chat template, for both multimodal (`< |patch|>` images / `< |video|>`) and text-only inference (**`llama-cpp-python` 0.4.11+**).
 * **OCR & Specialized Handlers:** Native handlers for `MiniCPM-v4.5 / v4.6`, `Qwen3-ASR`, `GLM-4.6V`, and more.
 
 ### ⚡ Speculative Decoding & Performance
@@ -42,12 +43,12 @@ An advanced, high-performance ComfyUI custom node suite for running Large Langua
 
 ### 📋 Requirements
 > [!IMPORTANT]
-> Requires **`llama-cpp-python` v0.3.49 or newer** (aligned with **v0.4.10** / Qwen4 day-one support, `llama_batch_ext` & Inkling 2 Mini). Pre-built wheels with CUDA 13.2, CUDA 13.1, CUDA 13.0, CUDA 12.8, and Metal acceleration can be found at the [`JamePeng/llama-cpp-python`](https://github.com/JamePeng/llama-cpp-python) repository.
+> Requires **`llama-cpp-python` v0.4.11** (aligned with Muse Glimmer 1.5, Qwen4 day-one support, `llama_batch_ext` & Inkling 2 Mini). Pre-built wheels with CUDA 13.0 (Windows), CUDA 13.1 (Linux), and Metal acceleration (macOS) can be found at the [`JamePeng/llama-cpp-python`](https://github.com/JamePeng/llama-cpp-python) repository.
 
 ### 1. Clone the repository into ComfyUI custom nodes:
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/sthao42/ComfyUI-llama-cpp_vlm.git
+git clone https://github.com/grimztha/ComfyUI-llama-cpp_vlm.git
 python -m pip install -r ComfyUI-llama-cpp_vlm/requirements.txt
 ```
 

@@ -94,8 +94,8 @@ def get_layer_count(path: str) -> Optional[int]:
             if magic != b"GGUF":
                 raise ValueError("Not a valid GGUF binary file.")
 
-            _version = read_u32(f)  # noqa: F841
-            _tensor_count = read_u64(f)  # noqa: F841
+            read_u32(f)  # version (unused, advances past GGUF header)
+            read_u64(f)  # tensor_count (unused, advances past GGUF header)
             kv_count = read_u64(f)
 
             for _ in range(kv_count):

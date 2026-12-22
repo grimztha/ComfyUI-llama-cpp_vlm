@@ -30,25 +30,35 @@ def redact_response_thinking(
     for choice in response.get("choices") or []:
         if not isinstance(choice, dict):
             continue
-        message = choice.get("message")
-        if not isinstance(message, dict):
-            continue
-        if isinstance(message.get("content"), str):
-            message["content"] = text_redactor(message["content"])
-        if "reasoning_content" in message:
-            message["reasoning_content"] = None
+        for key in ("message", "delta"):
+            message = choice.get(key)
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                message["content"] = text_redactor(content)
+            elif isinstance(content, list):
+                message["content"] = [
+                    text_redactor(part) if isinstance(part, str) else part
+                    for part in content
+                ]
+            for reasoning_key in ("reasoning_content", "reasoning"):
+                if reasoning_key in message:
+                    message[reasoning_key] = None
     return response
 
 
 def resolve_mtmd_base_handler(*preferred_names: str) -> Any:
     """Resolve the best available MTMD chat handler base class from ``llama_cpp``."""
-    names = (*preferred_names, "GenericMTMDChatHandler", "MTMDChatHandler")
+    modules = []
     for mod_path in ("llama_cpp.llama_chat_format", "llama_cpp.llama_multimodal"):
         try:
-            mod = __import__(mod_path, fromlist=["*"])
+            modules.append(__import__(mod_path, fromlist=["*"]))
         except Exception:
             continue
-        for name in names:
+    # Preferred names win across all modules before falling back to Generic/MTMD.
+    for name in (*preferred_names, "GenericMTMDChatHandler", "MTMDChatHandler"):
+        for mod in modules:
             cls = getattr(mod, name, None)
             if cls is not None:
                 return cls
@@ -108,11 +118,14 @@ def build_jinja_text_chat_handler(
     if not (hasattr(lcf, "Jinja2ChatFormatter") and hasattr(lcf, "chat_formatter_to_chat_completion_handler")):
         return None
 
-    cached: Dict[int, Any] = {}
+    # Keyed by id(llama); keep a strong ref to the Llama so a freed instance's
+    # id cannot be reused by a new Llama and pick up a stale handler.
+    cached: Dict[int, Tuple[Any, Any]] = {}
 
     def _text_chat_handler(*, llama: Any, messages: Any, **kwargs: Any) -> Any:
         cache_key = id(llama)
-        inner_handler = cached.get(cache_key)
+        cached_entry = cached.get(cache_key)
+        inner_handler = cached_entry[1] if cached_entry is not None and cached_entry[0] is llama else None
         if inner_handler is None:
             metadata = getattr(llama, "metadata", None) or {}
             template = metadata.get("tokenizer.chat_template") or fallback_template
@@ -150,7 +163,7 @@ def build_jinja_text_chat_handler(
                 return res
 
             inner_handler = lcf.chat_formatter_to_chat_completion_handler(_wrapped_formatter)
-            cached[cache_key] = inner_handler
+            cached[cache_key] = (llama, inner_handler)
 
         response = inner_handler(llama=llama, messages=messages, **kwargs)
         if response_redactor is not None:

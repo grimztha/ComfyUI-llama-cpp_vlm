@@ -158,7 +158,12 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         inst = nodes.llama_cpp_instruct_adv()
         import math
         self.assertTrue(math.isnan(inst.IS_CHANGED(None, "", "", "", "batch", 1, 256, -1, False, False, None)))
-        self.assertEqual(inst.IS_CHANGED(None, "", "", "", "batch", 1, 256, 42, False, True, None), "42_True")
+        changed = inst.IS_CHANGED(None, "", "", "", "batch", 1, 256, 42, False, True, None)
+        self.assertTrue(changed.startswith("42_True_"))
+        # Prompt/mode/size edits must invalidate the cache.
+        self.assertNotEqual(changed, inst.IS_CHANGED(None, "changed", "", "", "batch", 1, 256, 42, False, True, None))
+        self.assertNotEqual(changed, inst.IS_CHANGED(None, "", "", "", "one by one", 1, 256, 42, False, True, None))
+        self.assertNotEqual(changed, inst.IS_CHANGED(None, "", "", "", "batch", 1, 512, 42, False, True, None))
         self.assertEqual(inst.sanitize_seed(0xFFFFFFFF), 0xFFFFFFFF - 1)
         self.assertEqual(inst.sanitize_seed(0xFFFFFFFFFFFFFFFF), 0xFFFFFFFF - 1)
         self.assertEqual(inst.sanitize_seed(50, offset=5), 55)
@@ -547,7 +552,8 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         req_path = os.path.join(REPO_ROOT, "requirements.txt")
         with open(req_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("0.4.10", content)
+        self.assertIn("0.4.11", content)
+        self.assertNotIn("0.4.10", content)
         self.assertNotIn("0.4.9", content)
         self.assertNotIn("0.4.8", content)
         self.assertNotIn("0.4.7", content)
@@ -556,7 +562,8 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
         pyproject_path = os.path.join(REPO_ROOT, "pyproject.toml")
         with open(pyproject_path, "r", encoding="utf-8") as f:
             pyproject_content = f.read()
-        self.assertIn("0.4.10", pyproject_content)
+        self.assertIn("0.4.11", pyproject_content)
+        self.assertNotIn("0.4.10", pyproject_content)
         self.assertNotIn("0.4.9", pyproject_content)
 
     def test_multimodal_bypasses_model_draft_speculative(self):
@@ -1527,6 +1534,186 @@ class TestComfyUILlamaCppVLM(unittest.TestCase):
                         pass
                 else:
                     setattr(lcf_mod, attr, val)
+
+    def test_muse_glimmer_chat_handlers_registered(self):
+        self.assertIn("MuseGlimmer1.5", nodes.chat_handlers)
+        self.assertIn("MuseGlimmer1.5-Thinking", nodes.chat_handlers)
+
+    def test_muse_glimmer_chat_template_rendering(self):
+        from support.muse_glimmer_chat_handler import (
+            MUSE_GLIMMER_CHAT_TEMPLATE,
+            MUSE_GLIMMER_EOS_TOKEN,
+            MUSE_GLIMMER_IMAGE_TAG,
+            MUSE_GLIMMER_VIDEO_TAG,
+            MuseGlimmerChatHandler,
+        )
+        self.assertIn(MUSE_GLIMMER_IMAGE_TAG, MuseGlimmerChatHandler.KNOWN_MEDIA_TAGS)
+        self.assertIn(MUSE_GLIMMER_VIDEO_TAG, MuseGlimmerChatHandler.KNOWN_MEDIA_TAGS)
+        self.assertEqual(MuseGlimmerChatHandler.MUSE_GLIMMER_EOS_TOKEN, MUSE_GLIMMER_EOS_TOKEN)
+        self.assertIs(MuseGlimmerChatHandler.CHAT_FORMAT, MUSE_GLIMMER_CHAT_TEMPLATE)
+
+        # The suite stubs llama_cpp, so render with plain Jinja2 plus a local
+        # IgnoreGenerationTags extension (same role as Jinja2ChatFormatter's).
+        import datetime
+        import json
+        import jinja2
+        import jinja2.ext
+
+        class IgnoreGenerationTags(jinja2.ext.Extension):
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+                for node in body:
+                    node.set_lineno(lineno)
+                return body
+
+        env = jinja2.Environment(
+            trim_blocks=True,
+            lstrip_blocks=True,
+            extensions=[IgnoreGenerationTags, "jinja2.ext.loopcontrols"],
+        )
+        env.filters["tojson"] = lambda v, **kw: json.dumps(
+            v, sort_keys=kw.get("sort_keys", False),
+            separators=kw.get("separators", (", ", ": ")))
+        env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+        env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
+        tmpl = env.from_string(MUSE_GLIMMER_CHAT_TEMPLATE)
+
+        def _render(messages, effort):
+            return tmpl.render(messages=messages, reasoning_effort=effort)
+
+        rendered_low = _render([{"role": "user", "content": "Hello"}], "low")
+        self.assertIn("Reasoning strength: 8.", rendered_low)
+        rendered_xhigh = _render([{"role": "user", "content": "Hello"}], "xhigh")
+        self.assertIn("Reasoning strength: 512.", rendered_xhigh)
+
+        rendered_image = _render(
+            [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "Describe this image."},
+            ]}],
+            "low",
+        )
+        self.assertIn(MUSE_GLIMMER_IMAGE_TAG, rendered_image)
+        self.assertIn("Describe this image.", rendered_image)
+
+        with self.assertRaises(Exception):
+            _render([{"role": "user", "content": "Hello"}], "bogus")
+
+    def test_muse_glimmer_model_loader_and_text_only_routing(self):
+        import tempfile
+
+        loader = nodes.llama_cpp_model_loader()
+        captured = {}
+
+        def mock_init(self, model_path=None, chat_handler=None, **kwargs):
+            captured["chat_handler"] = chat_handler
+
+        orig_init = nodes.Llama.__init__
+        orig_resolve = nodes._resolve_llm_path
+        orig_text_factory = nodes.create_muse_glimmer_text_chat_handler
+        with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
+            fake_mmproj = tf.name
+        try:
+            nodes.Llama.__init__ = mock_init
+            nodes._resolve_llm_path = lambda llm_dir, fn: fake_mmproj if "mmproj" in fn else os.path.join(llm_dir, fn)
+
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                mmproj="mmproj-Muse-Glimmer-1.5.gguf",
+                chat_handler="MuseGlimmer1.5",
+            )
+            self.assertEqual(captured["chat_handler"].reasoning_effort, "low")
+            self.assertFalse(captured["chat_handler"].enable_thinking)
+
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                mmproj="mmproj-Muse-Glimmer-1.5.gguf",
+                chat_handler="MuseGlimmer1.5-Thinking",
+            )
+            self.assertEqual(captured["chat_handler"].reasoning_effort, "xhigh")
+            self.assertTrue(captured["chat_handler"].enable_thinking)
+
+            sentinel_handler = lambda **kw: {"choices": [{"message": {"content": "ok"}}]}
+            seen_think = []
+
+            def fake_text_factory(enable_thinking=False, **kw):
+                seen_think.append(enable_thinking)
+                return sentinel_handler
+
+            nodes.create_muse_glimmer_text_chat_handler = fake_text_factory
+            nodes.LLAMA_CPP_STORAGE.current_config = None
+            loader.loadmodel(
+                model="Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                mmproj="None",
+                chat_handler="MuseGlimmer1.5-Thinking",
+            )
+            self.assertEqual(seen_think, [True])
+            self.assertIs(captured["chat_handler"], sentinel_handler)
+        finally:
+            nodes.Llama.__init__ = orig_init
+            nodes._resolve_llm_path = orig_resolve
+            nodes.create_muse_glimmer_text_chat_handler = orig_text_factory
+            if os.path.exists(fake_mmproj):
+                os.unlink(fake_mmproj)
+
+    def test_muse_glimmer_non_thinking_redacts_thinking_in_output(self):
+        from support.muse_glimmer_chat_handler import (
+            MUSE_GLIMMER_EOM_TOKEN,
+            MUSE_GLIMMER_EOT_TOKEN,
+            MUSE_GLIMMER_REASONING_START,
+            MuseGlimmerChatHandler,
+            create_muse_glimmer_text_chat_handler,
+            is_non_thinking_effort,
+            redact_muse_glimmer_response_thinking,
+            redact_muse_glimmer_thinking_output,
+        )
+
+        self.assertTrue(is_non_thinking_effort("low"))
+        self.assertFalse(is_non_thinking_effort("xhigh"))
+        self.assertFalse(is_non_thinking_effort("high"))
+        self.assertFalse(is_non_thinking_effort(None))
+
+        answer_header = "<|start|>assistant to user" + "<|message|>"
+        self.assertEqual(
+            redact_muse_glimmer_thinking_output(
+                MUSE_GLIMMER_REASONING_START + "secret" + MUSE_GLIMMER_EOM_TOKEN
+                + answer_header + "Final answer." + MUSE_GLIMMER_EOT_TOKEN
+            ),
+            "Final answer.",
+        )
+        self.assertEqual(
+            redact_muse_glimmer_thinking_output(MUSE_GLIMMER_REASONING_START + "cut off"),
+            "",
+        )
+        self.assertEqual(redact_muse_glimmer_thinking_output("plain answer"), "plain answer")
+        self.assertIsNone(redact_muse_glimmer_thinking_output(None))
+
+        response = {"choices": [{"message": {
+            "content": MUSE_GLIMMER_REASONING_START + "x" + MUSE_GLIMMER_EOM_TOKEN + "Clean.",
+            "reasoning_content": "x",
+        }}]}
+        redact_muse_glimmer_response_thinking(response)
+        self.assertEqual(response["choices"][0]["message"]["content"], "Clean.")
+        self.assertIsNone(response["choices"][0]["message"]["reasoning_content"])
+
+        with self.assertRaises(ValueError):
+            MuseGlimmerChatHandler(mmproj_path="dummy.gguf", reasoning_effort="bogus")
+        with self.assertRaises(ValueError):
+            create_muse_glimmer_text_chat_handler(reasoning_effort="bogus")
+
+        # strip_think_block drops a Glimmer self-reasoning segment.
+        self.assertEqual(
+            nodes.strip_think_block(
+                MUSE_GLIMMER_REASONING_START + "hidden" + MUSE_GLIMMER_EOM_TOKEN
+                + answer_header + "Visible." + MUSE_GLIMMER_EOT_TOKEN
+            ),
+            "Visible.",
+        )
 
     def test_multimodal_keeps_dflash2_when_supports_predecoded_media_true(self):
         inst = nodes.llama_cpp_instruct_adv()
